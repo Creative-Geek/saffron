@@ -8,11 +8,11 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ## Screenshots
 
-![Saffron Ready-to-Scan start screen with drive picker and scan-source options](screenshots/start.png)
+![Saffron Ready-to-Scan start screen: persistent Select/Scan bar, capacity panel and scan-source options (no Path box)](screenshots/start.png)
 
 ![Tree view with loose-files group, extensions panel and full-width treemap](screenshots/folder.png)
 
-![Loose files grouped under a folder and shown inline with file-type icons](screenshots/files.png)
+![Loose files grouped under a folder, with direct-only totals, shown inline with file-type icons](screenshots/files.png)
 
 ![Explorer-style context menu over the treemap](screenshots/context.png)
 
@@ -20,18 +20,17 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ## Features
 
-- **Ready-to-Scan start screen** — Saffron never scans automatically on launch. Choose a drive, type/paste a folder, or pick a scan source, then click **Scan**.
-  - **Select Folder...** — native folder picker.
-  - **Select Multiple...** — scan several folders at once, combined under a synthetic root.
+- **Ready-to-Scan start screen, no Path box** — Saffron never scans automatically on launch. The persistent top scan bar has a **Select:** dropdown, **Scan** button, and capacity panel (`Selection`, `Total Space`, `Space Used`, `Space Free`). The same scan bar stays in place after scanning: pick another drive/source and click **Scan** to replace the scan (there is no separate "New Scan" screen or button).
+  - **Select Folder...** — native folder picker; choosing a folder starts the scan immediately.
+  - **Select Multiple...** — pick several folders at once; they scan immediately and combine under a synthetic root.
   - **MFT file...** — open a raw `$MFT` dump or an NTFS volume image offline.
   - **CSV file...** — load a previous Saffron CSV export and browse it like a live scan.
-  - Capacity panel (`Selection`, `Total Space`, `Space Used`, `Space Free`) for the selected drive/folder.
 - **Fast scanning engine** — Windows raw NTFS MFT scanning for whole drive roots with automatic fallback to a Win32 directory walk; Linux parallel `getdents64` + `statx` walker; portable fallback walker for other platforms. All scanned in-process with progress and cancellation.
 - **Windows: automatic elevation** — Saffron always tries to elevate via the UAC prompt on launch (`ShellExecuteW("runas")`, preserving arguments). If UAC is granted the elevated instance takes over; if declined or unavailable, Saffron keeps running unelevated and falls back to directory walking. Headless/tooling runs never prompt.
 - **No console window on Windows** — the Windows app is built as a GUI-subsystem executable (the optional `saffron-engine` CLI remains console-based).
 - **Dense virtualized tree** — sortable columns (`Name`, `% of Parent`, `Size`, `Allocated`, `Items`, `Files`, `Folders`, `Modified`, `Attr`), folder/file/drive icons, tree guide lines, expander boxes and `% of Parent` meter bars. Every child row is available (no 5000-row cap); only the visible rows are mounted.
-- **Loose-files groups** — each expanded folder with direct files shows an expandable `[N Files in <path>]` group first, before subfolders; expand it to see each loose file with its icon, logical and allocated size, `% of Parent`, and modified time.
-- **Explorer-like interaction** — single click highlights only; double-click, the expander box, Enter, or **Right arrow** expands/enters; **Left arrow** collapses the highlighted expanded folder or files group first, then highlights the parent, then collapses that, and so on; **Backspace** jumps up to the parent folder.
+- **Loose-files groups** — each expanded folder with direct files shows an expandable `[N Files in <path>]` group first, before subfolders. The group row's Size, Allocated, Items, Files and Folders columns total only the direct loose files (never subfolders); expand it to see each file with its icon, sizes, `% of Parent`, and modified time.
+- **Explorer-like interaction with expand/collapse animation** — single click highlights only; double-click, the expander box, Enter, or **Right arrow** expands/enters rows with a fade/slide transition; collapsing fades rows out while following rows glide into place. **Left arrow** collapses the highlighted expanded folder or files group first, then highlights the parent, then collapses that, and so on; **Backspace** jumps up to the parent folder.
 - **Hidden files and folders** — Unix dot-files/dot-folders are included in scans and Windows uses the real Hidden attribute; hidden rows stay visible with dimmed icon/name and `H` in `Attr`.
 - **Full-width cached treemap** — squarified layout for the whole scan with hover/selection overlays over a cached base, labels, icons in the tooltip, depth controls (`1 2 3 4 all`) and Logical/Allocated basis. Spans the full window width below both the tree and the extensions panel.
 - **Resizable panels** — drag the vertical splitter to resize the extensions panel and the horizontal splitter to resize tree vs. map height.

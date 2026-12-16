@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use rune::tok::type_;
 use rune::{
     Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, GrowthSpec, Icon, Phase, PointerEvent,
-    PointerPress, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text, text_input,
+    PointerPress, ScrollSpec, Side, TextStyle, Transition, Tx, col, el, icon, row, text,
+    text_input,
 };
 use saffron_engine::SortKey;
 use saffron_engine::treemap;
@@ -44,6 +45,16 @@ fn black_alpha(a: f32) -> Color {
         g: 0.0,
         b: 0.0,
         a,
+    }
+}
+
+fn fmt_modified(filetime: u64) -> String {
+    if filetime == 0 {
+        String::new()
+    } else {
+        let secs =
+            (filetime as f64 - saffron_engine::tree::FILETIME_UNIX_EPOCH as f64) / 10_000_000.0;
+        fmt_time(Some(secs))
     }
 }
 
@@ -122,7 +133,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let win_w = cx.window_width();
     let types_max = (win_w * TYPES_MAX_FRAC).max(TYPES_MIN_W);
     let types_w = s.types_w.clamp(TYPES_MIN_W, types_max);
-    let main_h = (cx.window_height() - HEADER_H - CRUMBS_H - FOOTER_H - 3.0).max(120.0);
+    let main_h =
+        (cx.window_height() - HEADER_H - SCAN_BAR_H - CRUMBS_H - FOOTER_H - 4.0).max(120.0);
     let tree_h = ((main_h - SPLITTER_H) * s.split_frac)
         .round()
         .clamp(60.0, (main_h - SPLITTER_H - 90.0).max(60.0));
@@ -139,6 +151,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .child(header(s))
+        .child(divider())
+        .child(scan_bar(s))
         .child(divider())
         .child(crumbs(s))
         .child(divider());
@@ -172,6 +186,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     root = root.child(main).child(divider()).child(footer(s));
 
+    if s.picker_open {
+        root = root.child(scan_dropdown(s));
+    }
     if let Some(popup) = search_popup(s) {
         root = root.child(popup);
     }
@@ -214,7 +231,7 @@ fn info_row(label: &str, value: String) -> El {
 }
 
 fn current_dir_hint(s: &State) -> Option<std::path::PathBuf> {
-    if let ScanSource::Directory(p) = &s.source
+    if let ScanSource::Directory(p) = displayed_source(s)
         && p.is_dir()
     {
         return Some(p.clone());
@@ -271,47 +288,61 @@ fn file_name_string(p: &std::path::Path) -> String {
         .unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
-fn start_screen(s: &State) -> El {
-    let brand_row = row()
-        .key("start-header")
-        .w_full()
-        .h(HEADER_H)
-        .px(14.0)
-        .gap(9.0)
-        .items_center()
-        .fill(PANEL)
-        .child(icon(&icons::BRAND, 22.0))
-        .child(text(APP_NAME).font(title_style()).color(TEXT))
-        .child(text(APP_TAGLINE).font(small_style()).color(DIM));
+fn displayed_source(s: &State) -> &ScanSource {
+    s.start_source.as_ref().unwrap_or(&s.source)
+}
 
-    let raw = s
-        .target_input
-        .text
-        .trim()
-        .trim_matches('"')
-        .trim()
-        .to_string();
-    let selected_label = match &s.start_source {
-        Some(ScanSource::Multiple(v)) => format!("{} folders selected", v.len()),
-        Some(ScanSource::MftFile(p)) => format!("MFT file: {}", file_name_string(p)),
-        Some(ScanSource::CsvFile(p)) => format!("CSV file: {}", file_name_string(p)),
-        Some(ScanSource::Directory(p)) => p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| p.to_string_lossy().into_owned()),
-        None => s
-            .drives
-            .get(s.drive_index)
-            .filter(|d| d.path.eq_ignore_ascii_case(&raw))
-            .map(|d| d.label.clone())
-            .or_else(|| s.drives.get(s.drive_index).map(|d| d.label.clone()))
-            .unwrap_or_else(|| "Select a drive".to_string()),
+fn source_menu_label(s: &State) -> String {
+    match displayed_source(s) {
+        ScanSource::Directory(p) => {
+            let text = p.to_string_lossy();
+            s.drives
+                .iter()
+                .find(|d| d.path.eq_ignore_ascii_case(&text))
+                .map(|d| d.label.clone())
+                .unwrap_or_else(|| format!("<Folder> {text}"))
+        }
+        ScanSource::Multiple(v) => format!("<Multiple> {} folders", v.len()),
+        ScanSource::MftFile(p) => format!("<MFT file> {}", file_name_string(p)),
+        ScanSource::CsvFile(p) => format!("<CSV file> {}", file_name_string(p)),
+    }
+}
+
+fn source_selection_display(s: &State) -> String {
+    match displayed_source(s) {
+        ScanSource::Directory(p) => {
+            let text = p.to_string_lossy();
+            s.drives
+                .iter()
+                .find(|d| d.path.eq_ignore_ascii_case(&text))
+                .map(|d| d.label.clone())
+                .unwrap_or_else(|| format!("<Folder> {text}"))
+        }
+        ScanSource::Multiple(v) => format!("<Folder> {} folders selected", v.len()),
+        ScanSource::MftFile(p) => format!("<MFT file> {}", p.display()),
+        ScanSource::CsvFile(p) => format!("<CSV file> {}", p.display()),
+    }
+}
+
+fn scan_bar(s: &State) -> El {
+    let menu_label = source_menu_label(s);
+    let menu_icon = match displayed_source(s) {
+        ScanSource::Directory(p)
+            if s.drives
+                .iter()
+                .any(|d| d.path.eq_ignore_ascii_case(&p.to_string_lossy())) =>
+        {
+            &icons::DRIVE
+        }
+        ScanSource::Directory(_) => &icons::FOLDER_OPEN,
+        ScanSource::Multiple(_) => &icons::FOLDER,
+        ScanSource::MftFile(_) => &icons::DRIVE,
+        ScanSource::CsvFile(_) => &icons::TYPE_LIST,
     };
     let select_btn = el()
         .key("drive-select")
         .role("button")
-        .w(330.0)
+        .w(360.0)
         .h(28.0)
         .px(9.0)
         .items_center()
@@ -326,9 +357,9 @@ fn start_screen(s: &State) -> El {
                 .items_center()
                 .grow(1.0)
                 .shrink()
-                .child(icon(&icons::DRIVE, 15.0))
+                .child(icon(menu_icon, 15.0))
                 .child(
-                    text(selected_label)
+                    text(menu_label)
                         .font(body_style())
                         .color(TEXT)
                         .shrink()
@@ -354,59 +385,7 @@ fn start_screen(s: &State) -> El {
         .child(text("Scan").font(bold_style()).color(Color::WHITE))
         .on_press(|s: &mut State| s.scan_from_start());
 
-    let path_field = text_input(&s.target_input, type_::BODY)
-        .key("path-input")
-        .label("Folder or path")
-        .placeholder("Folder path, e.g. C:\\ or /home/you", DIM)
-        .color(TEXT)
-        .align_y(Align::Center)
-        .grow(1.0)
-        .shrink()
-        .h(28.0)
-        .px(8.0)
-        .radius(4.0)
-        .fill(PANEL2)
-        .border(1.0, BORDER)
-        .focus_border(ACCENT)
-        .on_edit(|s: &mut State| &mut s.target_input)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.scan_from_start());
-
-    let left_col = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(7.0)
-        .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(text("Select:").font(body_style()).color(TEXT))
-                .child(select_btn)
-                .child(scan_btn),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(text("Path:").font(body_style()).color(DIM).w(46.0))
-                .child(path_field),
-        );
-
-    let selection_display = match &s.start_source {
-        Some(ScanSource::Multiple(v)) => format!("{} folders selected", v.len()),
-        Some(ScanSource::MftFile(p)) => format!("MFT file: {}", p.display()),
-        Some(ScanSource::CsvFile(p)) => format!("CSV file: {}", p.display()),
-        _ if raw.is_empty() => "—".to_string(),
-        _ if s
-            .drives
-            .get(s.drive_index)
-            .is_some_and(|d| d.path.eq_ignore_ascii_case(&raw)) =>
-        {
-            s.drives[s.drive_index].label.clone()
-        }
-        _ => raw.clone(),
-    };
+    let selection_display = source_selection_display(s);
     let total_txt = s
         .drive_info
         .map(|d| fmt_bytes(d.total))
@@ -429,18 +408,30 @@ fn start_screen(s: &State) -> El {
         .child(info_row("Space Used:", used_txt))
         .child(info_row("Space Free:", free_txt));
 
-    let selection_panel = row()
+    row()
         .key("scan-select")
         .w_full()
-        .h(96.0)
+        .h(SCAN_BAR_H)
         .px(16.0)
         .gap(16.0)
         .items_center()
         .fill(PANEL)
-        .child(left_col)
-        .child(el().w(1.0).h(66.0).fill(DIVIDER))
-        .child(info_col);
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .child(text("Select:").font(body_style()).color(TEXT))
+                .child(select_btn)
+                .child(scan_btn),
+        )
+        .child(el().w(1.0).h(60.0).fill(DIVIDER))
+        .child(info_col)
+}
 
+fn start_center(s: &State) -> El {
     let mut center = col()
         .key("start-ready")
         .w_full()
@@ -455,14 +446,14 @@ fn start_screen(s: &State) -> El {
                 .color(TEXT),
         )
         .child(
-            text("Choose a drive or folder above, then click Scan.")
+            text("Select a drive and click Scan, or pick a folder or source from the Select menu.")
                 .font(body_style())
                 .color(DIM),
         );
     if let Some(err) = &s.scan_error {
         let cancelled = err == "Scan cancelled";
         let msg = if cancelled {
-            "Scan cancelled — choose a drive or folder above, then click Scan.".to_string()
+            "Scan cancelled — choose a drive or source, then click Scan.".to_string()
         } else {
             format!("Scan failed: {err}")
         };
@@ -481,193 +472,173 @@ fn start_screen(s: &State) -> El {
         };
         center = center.child(text(hint).font(small_style()).color(DIM2));
     }
+    center
+}
 
-    let dropdown = if s.picker_open {
-        let mut list = col()
-            .key("drive-list")
-            .anchored("drive-select", Side::Bottom, Align::Start, 4.0)
-            .w(370.0)
-            .padding(4.0)
-            .fill(MENU)
-            .border(1.0, BORDER)
-            .radius(6.0)
-            .shadow(8.0, 18.0, black_alpha(0.45));
-        if s.drives.is_empty() {
-            list = list.child(
-                row().w_full().h(30.0).px(8.0).items_center().child(
-                    text("No drives found — type a path above")
-                        .font(body_style())
+fn scan_dropdown(s: &State) -> El {
+    let mut list = col()
+        .key("drive-list")
+        .anchored("drive-select", Side::Bottom, Align::Start, 4.0)
+        .w(390.0)
+        .padding(4.0)
+        .fill(MENU)
+        .border(1.0, BORDER)
+        .radius(6.0)
+        .shadow(8.0, 18.0, black_alpha(0.45));
+    if s.drives.is_empty() {
+        list = list.child(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .items_center()
+                .child(text("No drives found").font(body_style()).color(DIM)),
+        );
+    }
+    for (i, d) in s.drives.iter().enumerate() {
+        let active = i == s.drive_index;
+        list = list.child(
+            row()
+                .key(format!("drive-{i}"))
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .justify_between()
+                .radius(3.0)
+                .fill(if active { PANEL3 } else { MENU })
+                .hover_fill(rgb(0x4a4a54))
+                .on_press(move |s: &mut State| s.select_drive(i))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(icon(&icons::DRIVE, 15.0))
+                        .child(
+                            text(d.label.clone())
+                                .font(body_style())
+                                .color(TEXT)
+                                .shrink()
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!("{} free", fmt_bytes(d.free)))
+                        .font(small_style())
                         .color(DIM),
                 ),
-            );
-        }
-        for (i, d) in s.drives.iter().enumerate() {
-            let active = i == s.drive_index;
-            list = list.child(
-                row()
-                    .key(format!("drive-{i}"))
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .gap(8.0)
-                    .items_center()
-                    .justify_between()
-                    .radius(3.0)
-                    .fill(if active { PANEL3 } else { MENU })
-                    .hover_fill(rgb(0x4a4a54))
-                    .on_press(move |s: &mut State| s.select_drive(i))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .items_center()
-                            .child(icon(&icons::DRIVE, 15.0))
-                            .child(
-                                text(d.label.clone())
-                                    .font(body_style())
-                                    .color(TEXT)
-                                    .shrink()
-                                    .truncate(),
-                            ),
+        );
+    }
+    list = list
+        .child(picker_sep())
+        .child(picker_option(
+            "pick-folder",
+            &icons::FOLDER_OPEN,
+            "Select Folder...",
+            |s: &mut State, tx: &mut Tx| {
+                s.picker_open = false;
+                let mut opts = FileDialogOptions::new();
+                opts.title = "Select Folder".into();
+                opts.directory = current_dir_hint(s);
+                opts.confirm_label = Some("Select".into());
+                tx.open_folder(opts, |s: &mut State, result, _tx| match result {
+                    Ok(Some(path)) => {
+                        s.choose_folder_path(path);
+                        s.scan_from_start();
+                    }
+                    Ok(None) => {}
+                    Err(e) => s.scan_error = Some(format!("Folder dialog failed: {e}")),
+                });
+            },
+        ))
+        .child(picker_option(
+            "pick-multi",
+            &icons::FOLDER,
+            "Select Multiple...",
+            |s: &mut State, tx: &mut Tx| {
+                s.picker_open = false;
+                let mut opts = FileDialogOptions::new();
+                opts.title = "Select Folders to Scan".into();
+                opts.directory = current_dir_hint(s);
+                opts.confirm_label = Some("Select".into());
+                tx.open_folders(opts, |s: &mut State, result, _tx| match result {
+                    Ok(Some(paths)) => {
+                        s.choose_folders_paths(paths);
+                        s.scan_from_start();
+                    }
+                    Ok(None) => {}
+                    Err(e) => s.scan_error = Some(format!("Folders dialog failed: {e}")),
+                });
+            },
+        ))
+        .child(picker_option(
+            "pick-mft",
+            &icons::DRIVE,
+            "MFT file...",
+            |s: &mut State, tx: &mut Tx| {
+                s.picker_open = false;
+                let mut opts = FileDialogOptions::new()
+                    .filter(
+                        "MFT dumps and NTFS images",
+                        &["mft", "bin", "img", "raw", "dd"],
                     )
-                    .child(
-                        text(format!("{} free", fmt_bytes(d.free)))
-                            .font(small_style())
-                            .color(DIM),
-                    ),
-            );
-        }
-        list = list
-            .child(picker_sep())
-            .child(picker_option(
-                "pick-folder",
-                &icons::FOLDER_OPEN,
-                "Select Folder...",
-                |s: &mut State, tx: &mut Tx| {
-                    s.picker_open = false;
-                    let mut opts = FileDialogOptions::new();
-                    opts.title = "Select Folder".into();
-                    opts.directory = current_dir_hint(s);
-                    opts.confirm_label = Some("Select".into());
-                    tx.open_folder(opts, |s: &mut State, result, _tx| match result {
-                        Ok(Some(path)) => s.choose_folder_path(path),
-                        Ok(None) => {}
-                        Err(e) => s.scan_error = Some(format!("Folder dialog failed: {e}")),
-                    });
-                },
-            ))
-            .child(picker_option(
-                "pick-multi",
-                &icons::FOLDER,
-                "Select Multiple...",
-                |s: &mut State, tx: &mut Tx| {
-                    s.picker_open = false;
-                    let mut opts = FileDialogOptions::new();
-                    opts.title = "Select Folders to Scan".into();
-                    opts.directory = current_dir_hint(s);
-                    opts.confirm_label = Some("Select".into());
-                    tx.open_folders(opts, |s: &mut State, result, _tx| match result {
-                        Ok(Some(paths)) => s.choose_folders_paths(paths),
-                        Ok(None) => {}
-                        Err(e) => s.scan_error = Some(format!("Folders dialog failed: {e}")),
-                    });
-                },
-            ))
-            .child(picker_option(
-                "pick-mft",
-                &icons::DRIVE,
-                "MFT file...",
-                |s: &mut State, tx: &mut Tx| {
-                    s.picker_open = false;
-                    let mut opts = FileDialogOptions::new()
-                        .filter(
-                            "MFT dumps and NTFS images",
-                            &["mft", "bin", "img", "raw", "dd"],
-                        )
-                        .filter("All files", &["*"]);
-                    opts.title = "Open MFT File".into();
-                    opts.directory = current_dir_hint(s);
-                    tx.open_file(opts, |s: &mut State, result, _tx| match result {
-                        Ok(Some(path)) => s.choose_mft_path(path),
-                        Ok(None) => {}
-                        Err(e) => s.scan_error = Some(format!("MFT file dialog failed: {e}")),
-                    });
-                },
-            ))
-            .child(picker_option(
-                "pick-csv",
-                &icons::TYPE_LIST,
-                "CSV file...",
-                |s: &mut State, tx: &mut Tx| {
-                    s.picker_open = false;
-                    let mut opts = FileDialogOptions::new()
-                        .filter("CSV files", &["csv"])
-                        .filter("All files", &["*"]);
-                    opts.title = "Open CSV File".into();
-                    opts.directory = current_dir_hint(s);
-                    tx.open_file(opts, |s: &mut State, result, _tx| match result {
-                        Ok(Some(path)) => s.choose_csv_path(path),
-                        Ok(None) => {}
-                        Err(e) => s.scan_error = Some(format!("CSV file dialog failed: {e}")),
-                    });
-                },
-            ));
-        list
-    } else {
-        el().size(0.0, 0.0)
-    };
+                    .filter("All files", &["*"]);
+                opts.title = "Open MFT File".into();
+                opts.directory = current_dir_hint(s);
+                tx.open_file(opts, |s: &mut State, result, _tx| match result {
+                    Ok(Some(path)) => {
+                        s.choose_mft_path(path);
+                        s.scan_from_start();
+                    }
+                    Ok(None) => {}
+                    Err(e) => s.scan_error = Some(format!("MFT file dialog failed: {e}")),
+                });
+            },
+        ))
+        .child(picker_option(
+            "pick-csv",
+            &icons::TYPE_LIST,
+            "CSV file...",
+            |s: &mut State, tx: &mut Tx| {
+                s.picker_open = false;
+                let mut opts = FileDialogOptions::new()
+                    .filter("CSV files", &["csv"])
+                    .filter("All files", &["*"]);
+                opts.title = "Open CSV File".into();
+                opts.directory = current_dir_hint(s);
+                tx.open_file(opts, |s: &mut State, result, _tx| match result {
+                    Ok(Some(path)) => {
+                        s.choose_csv_path(path);
+                        s.scan_from_start();
+                    }
+                    Ok(None) => {}
+                    Err(e) => s.scan_error = Some(format!("CSV file dialog failed: {e}")),
+                });
+            },
+        ));
+    list
+}
 
-    col()
+fn start_screen(s: &State) -> El {
+    let mut root = col()
         .key("start-screen")
         .w_full()
         .h_full()
         .fill(BG)
-        .child(brand_row)
+        .child(header(s))
         .child(divider())
-        .child(selection_panel)
+        .child(scan_bar(s))
         .child(divider())
-        .child(center)
-        .child(dropdown)
+        .child(start_center(s));
+    if s.picker_open {
+        root = root.child(scan_dropdown(s));
+    }
+    root
 }
 
 fn header(s: &State) -> El {
-    let meta = s.meta_text();
-    let search = text_input(&s.search, type_::BODY)
-        .key("search")
-        .label("Search this scan")
-        .placeholder("Search this scan  ( / )", DIM)
-        .color(TEXT)
-        .align_y(Align::Center)
-        .w(260.0)
-        .h(28.0)
-        .px(8.0)
-        .radius(4.0)
-        .fill(PANEL2)
-        .border(1.0, BORDER)
-        .focus_border(ACCENT)
-        .on_edit(|s: &mut State| &mut s.search)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.search_submit());
-    let types = icon_button("types-btn", &icons::TYPE_LIST, "Types", s.show_types)
-        .on_press(|s: &mut State| s.toggle_types());
-    let export_csv = icon_button("export-csv-btn", &icons::SAVE, "Export CSV", false).on_press(
-        |s: &mut State, tx: &mut Tx| {
-            let mut opts = FileDialogOptions::new().filter("CSV files", &["csv"]);
-            opts.title = "Export Scan to CSV".into();
-            opts.confirm_label = Some("Export".into());
-            opts.file_name = Some(s.suggested_csv_name());
-            tx.save_file(opts, |s: &mut State, result, _tx| match result {
-                Ok(Some(path)) => s.export_csv_to(path),
-                Ok(None) => {}
-                Err(e) => {
-                    s.toast = Some((format!("CSV export dialog failed: {e}"), s.now + 4.0));
-                }
-            });
-        },
-    );
-    let new_scan = icon_button("new-scan-btn", &icons::PLUS, "New Scan", false)
-        .on_press(|s: &mut State| s.return_to_start());
-    let rescan = icon_button("rescan-btn", &icons::REFRESH, "Rescan", false)
-        .on_press(|s: &mut State| s.rescan());
-    row()
+    let mut r = row()
         .key("header")
         .w_full()
         .h(HEADER_H)
@@ -676,20 +647,64 @@ fn header(s: &State) -> El {
         .items_center()
         .fill(PANEL)
         .child(icon(&icons::BRAND, 20.0))
-        .child(text(APP_NAME).font(title_style()).color(TEXT))
-        .child(
-            text(meta)
-                .font(body_style())
+        .child(text(APP_NAME).font(title_style()).color(TEXT));
+    if s.tree.is_some() {
+        let meta = s.meta_text();
+        let search = text_input(&s.search, type_::BODY)
+            .key("search")
+            .label("Search this scan")
+            .placeholder("Search this scan  ( / )", DIM)
+            .color(TEXT)
+            .align_y(Align::Center)
+            .w(260.0)
+            .h(28.0)
+            .px(8.0)
+            .radius(4.0)
+            .fill(PANEL2)
+            .border(1.0, BORDER)
+            .focus_border(ACCENT)
+            .on_edit(|s: &mut State| &mut s.search)
+            .on_submit(|s: &mut State, _tx: &mut Tx| s.search_submit());
+        let types = icon_button("types-btn", &icons::TYPE_LIST, "Types", s.show_types)
+            .on_press(|s: &mut State| s.toggle_types());
+        let export_csv = icon_button("export-csv-btn", &icons::SAVE, "Export CSV", false).on_press(
+            |s: &mut State, tx: &mut Tx| {
+                let mut opts = FileDialogOptions::new().filter("CSV files", &["csv"]);
+                opts.title = "Export Scan to CSV".into();
+                opts.confirm_label = Some("Export".into());
+                opts.file_name = Some(s.suggested_csv_name());
+                tx.save_file(opts, |s: &mut State, result, _tx| match result {
+                    Ok(Some(path)) => s.export_csv_to(path),
+                    Ok(None) => {}
+                    Err(e) => {
+                        s.toast = Some((format!("CSV export dialog failed: {e}"), s.now + 4.0));
+                    }
+                });
+            },
+        );
+        r = r
+            .child(
+                text(meta)
+                    .font(body_style())
+                    .color(DIM)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(search)
+            .child(types)
+            .child(export_csv);
+    } else {
+        r = r.child(
+            text(APP_TAGLINE)
+                .font(small_style())
                 .color(DIM)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
-        )
-        .child(search)
-        .child(types)
-        .child(export_csv)
-        .child(new_scan)
-        .child(rescan)
+        );
+    }
+    r
 }
 
 fn crumbs(s: &State) -> El {
@@ -920,6 +935,11 @@ fn tree_row(s: &State, i: usize) -> El {
     } else {
         node.size
     };
+    let loose = if r.kind == RowKind::FilesGroup {
+        crate::state::loose_file_stats(tree, r.node)
+    } else {
+        crate::state::LooseStats::default()
+    };
     let selected = s.is_row_selected(&r);
     let hidden = crate::state::node_hidden(node);
     let bg = if selected { SEL } else { PANEL };
@@ -1025,15 +1045,11 @@ fn tree_row(s: &State, i: usize) -> El {
         RowKind::Dir => (node.name.to_string(), dir_style()),
         RowKind::File => (node.name.to_string(), body_style()),
         RowKind::FilesGroup => {
-            let direct_files = tree
-                .children(r.node)
-                .filter(|&c| !tree.node(c).is_dir)
-                .count() as u64;
-            let word = if direct_files == 1 { "File" } else { "Files" };
+            let word = if loose.files == 1 { "File" } else { "Files" };
             (
                 format!(
                     "[{} {} in {}]",
-                    fmt_thousands(direct_files),
+                    fmt_thousands(loose.files),
                     word,
                     tree.path(r.node)
                 ),
@@ -1066,7 +1082,14 @@ fn tree_row(s: &State, i: usize) -> El {
             .ml(text_ml),
     );
 
-    let share = if r.kind == RowKind::Dir || r.kind == RowKind::File {
+    let share = if r.kind == RowKind::FilesGroup {
+        // Loose files are a share of the containing folder, not of its parent folder.
+        if node.size > 0 {
+            loose.size as f64 * 100.0 / node.size as f64
+        } else {
+            0.0
+        }
+    } else if r.kind == RowKind::Dir || r.kind == RowKind::File {
         if parent_size > 0 {
             node.size as f64 * 100.0 / parent_size as f64
         } else {
@@ -1081,20 +1104,35 @@ fn tree_row(s: &State, i: usize) -> El {
         String::new()
     };
     let blank = String::new();
-    let items = if r.kind == RowKind::File {
-        blank.clone()
-    } else {
-        fmt_compact(node.files + node.dirs + u64::from(node.is_dir))
+    let items = match r.kind {
+        RowKind::File => blank.clone(),
+        RowKind::FilesGroup => fmt_compact(loose.files),
+        RowKind::Dir => fmt_compact(node.files + node.dirs + u64::from(node.is_dir)),
     };
-    let files = if r.kind == RowKind::File {
-        blank.clone()
-    } else {
-        fmt_compact(node.files)
+    let files = match r.kind {
+        RowKind::File => blank.clone(),
+        RowKind::FilesGroup => fmt_compact(loose.files),
+        RowKind::Dir => fmt_compact(node.files),
     };
-    let folders = if r.kind == RowKind::File {
-        blank.clone()
+    let folders = match r.kind {
+        RowKind::File => blank.clone(),
+        RowKind::FilesGroup => "0".to_string(),
+        RowKind::Dir => fmt_compact(node.dirs),
+    };
+    let display_size = if r.kind == RowKind::FilesGroup {
+        loose.size
     } else {
-        fmt_compact(node.dirs)
+        node.size
+    };
+    let display_alloc = if r.kind == RowKind::FilesGroup {
+        loose.allocated
+    } else {
+        node.allocated
+    };
+    let display_modified = if r.kind == RowKind::FilesGroup {
+        loose.modified
+    } else {
+        node.modified
     };
     let attr = match r.kind {
         RowKind::File => {
@@ -1128,7 +1166,8 @@ fn tree_row(s: &State, i: usize) -> El {
         .h(ROW_H)
         .items_center()
         .fill(bg)
-        .hover_fill(hover_bg);
+        .hover_fill(hover_bg)
+        .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()));
     let shell = match r.kind {
         RowKind::Dir => {
             let id = r.node;
@@ -1160,14 +1199,14 @@ fn tree_row(s: &State, i: usize) -> El {
     shell
         .child(name_cell)
         .child(pct_cell(share, pct, selected))
-        .child(num_cell(COL_SIZE, fmt_bytes(node.size), primary))
-        .child(num_cell(COL_ALLOC, fmt_bytes(node.allocated), secondary))
+        .child(num_cell(COL_SIZE, fmt_bytes(display_size), primary))
+        .child(num_cell(COL_ALLOC, fmt_bytes(display_alloc), secondary))
         .child(num_cell(COL_ITEMS, items, secondary))
         .child(num_cell(COL_FILES, files, secondary))
         .child(num_cell(COL_FOLDERS, folders, secondary))
         .child(num_cell(
             COL_MODIFIED,
-            fmt_time(node.modified_unix()),
+            fmt_modified(display_modified),
             secondary,
         ))
         .child(num_cell(COL_ATTR, attr.to_string(), secondary))

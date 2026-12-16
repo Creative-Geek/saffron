@@ -151,6 +151,31 @@ pub struct DeleteConfirm {
     pub permanent: bool,
 }
 
+/// Totals for the direct loose files of one folder (not including subfolders' contents).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LooseStats {
+    pub files: u64,
+    pub size: u64,
+    pub allocated: u64,
+    /// Latest modification FILETIME among the direct files (0 if none).
+    pub modified: u64,
+}
+
+/// Sum only the direct child files of `folder`; subdirectories and their sizes are excluded.
+pub fn loose_file_stats(tree: &Tree, folder: u32) -> LooseStats {
+    let mut out = LooseStats::default();
+    for c in tree.children(folder) {
+        let n = tree.node(c);
+        if !n.is_dir {
+            out.files += 1;
+            out.size = out.size.saturating_add(n.size);
+            out.allocated = out.allocated.saturating_add(n.allocated);
+            out.modified = out.modified.max(n.modified);
+        }
+    }
+    out
+}
+
 /// Whether a node is hidden: Windows uses FILE_ATTRIBUTE_HIDDEN (0x2); Unix marks dot-names
 /// with the same bit (and they also count as hidden by name for synthetic trees).
 pub fn node_hidden(node: &saffron_engine::Node) -> bool {
@@ -273,6 +298,22 @@ impl State {
     pub fn new(target: PathBuf, headless_sync: bool) -> Self {
         let target_text = target.to_string_lossy().into_owned();
         let source = ScanSource::Directory(target.clone());
+        let drives = drives::list_drives();
+        let drive_index = drives::default_drive(&drives);
+        let drive_info = drives
+            .iter()
+            .find(|d| d.path.eq_ignore_ascii_case(&target_text))
+            .map(|d| DiskInfo {
+                total: d.total,
+                free: d.free,
+            })
+            .or_else(|| {
+                if target.is_dir() {
+                    drives::disk_info(&target_text)
+                } else {
+                    None
+                }
+            });
         State {
             source,
             start_source: None,
@@ -295,10 +336,10 @@ impl State {
             headless_sync,
             scan_method_pref: Method::Auto,
             target_input: TextEdit::new(target_text),
-            drives: Vec::new(),
-            drive_index: 0,
+            drives,
+            drive_index,
             picker_open: false,
-            drive_info: None,
+            drive_info,
             last_input_path: String::new(),
             expanded: HashSet::new(),
             files_open: HashSet::new(),
@@ -327,7 +368,7 @@ impl State {
             basis: Basis::Logical,
             win_w: WIN_W,
             win_h: WIN_H,
-            main_h: WIN_H - HEADER_H - CRUMBS_H - FOOTER_H - 3.0,
+            main_h: WIN_H - HEADER_H - SCAN_BAR_H - CRUMBS_H - FOOTER_H - 4.0,
             split_frac: 0.45,
             split_start: 0.45,
             dragging_split: false,
@@ -398,8 +439,8 @@ impl State {
         self.drive_index = idx;
         self.target_input.replace_text(&d.path);
         self.last_input_path = d.path.clone();
-        self.start_source = None;
-        self.source = ScanSource::Directory(PathBuf::from(&d.path));
+        // Selecting a drive stages it; Scan replaces the current scan (or rescans it).
+        self.start_source = Some(ScanSource::Directory(PathBuf::from(&d.path)));
         self.drive_info = Some(DiskInfo {
             total: d.total,
             free: d.free,
@@ -408,13 +449,12 @@ impl State {
         self.scan_error = None;
     }
 
-    /// Native "Select Folder..." result: stage that folder as the path (Scan still needed).
+    /// Native "Select Folder..." result: stage that folder for an immediate scan.
     pub fn choose_folder_path(&mut self, path: PathBuf) {
         let text = path.to_string_lossy().into_owned();
         self.target_input.replace_text(&text);
         self.last_input_path = text.clone();
-        self.start_source = None;
-        self.source = ScanSource::Directory(path.clone());
+        self.start_source = Some(ScanSource::Directory(path));
         self.picker_open = false;
         self.scan_error = None;
         self.drive_index = self.drives.len();
@@ -468,74 +508,76 @@ impl State {
         self.drive_info = None;
     }
 
-    /// Validate the staged start-screen source (native picker source or the path field) and
-    /// start scanning. Never scans automatically.
+    /// Validate the staged scan source (selected drive, native picker choice, or legacy path
+    /// text) and start scanning. The persistent Scan button always uses this; selecting a new
+    /// drive/folder replaces the scan without any separate "New Scan" screen.
     pub fn scan_from_start(&mut self) {
         self.picker_open = false;
-        if let Some(src) = self.start_source.take() {
-            let err = match &src {
-                ScanSource::Multiple(dirs) if dirs.is_empty() => {
-                    Some("Choose at least one folder".to_string())
+        let staged = self.start_source.take();
+        let src = if let Some(src) = staged.clone() {
+            src
+        } else {
+            let raw = self
+                .target_input
+                .text
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                self.scan_error = Some("Choose a drive or folder first".into());
+                return;
+            }
+            let path = PathBuf::from(&raw);
+            match std::fs::metadata(&path) {
+                Err(e) => {
+                    self.scan_error = Some(format!("Cannot open {raw}: {e}"));
+                    return;
                 }
-                ScanSource::Multiple(dirs) => dirs
-                    .iter()
-                    .find(|p| !p.is_dir())
-                    .map(|p| format!("Not a folder: {}", p.display())),
-                ScanSource::MftFile(p) => {
-                    (!p.is_file()).then(|| format!("MFT file not found: {}", p.display()))
+                Ok(m) if !m.is_dir() => {
+                    self.scan_error = Some(format!("Not a folder: {raw}"));
+                    return;
                 }
-                ScanSource::CsvFile(p) => {
-                    (!p.is_file()).then(|| format!("CSV file not found: {}", p.display()))
-                }
-                ScanSource::Directory(p) => {
-                    (!p.is_dir()).then(|| format!("Not a folder: {}", p.display()))
-                }
-            };
-            if let Some(err) = err {
-                self.scan_error = Some(err);
+                Ok(_) => {}
+            }
+            ScanSource::Directory(path)
+        };
+        let err = match &src {
+            ScanSource::Multiple(dirs) if dirs.is_empty() => {
+                Some("Choose at least one folder".to_string())
+            }
+            ScanSource::Multiple(dirs) => dirs
+                .iter()
+                .find(|p| !p.is_dir())
+                .map(|p| format!("Not a folder: {}", p.display())),
+            ScanSource::MftFile(p) => {
+                (!p.is_file()).then(|| format!("MFT file not found: {}", p.display()))
+            }
+            ScanSource::CsvFile(p) => {
+                (!p.is_file()).then(|| format!("CSV file not found: {}", p.display()))
+            }
+            ScanSource::Directory(p) => {
+                (!p.is_dir()).then(|| format!("Not a folder: {}", p.display()))
+            }
+        };
+        if let Some(err) = err {
+            self.scan_error = Some(err);
+            if staged.is_some() {
                 self.start_source = Some(src);
-                return;
             }
-            self.target = src.primary_path();
-            self.source = src;
+            return;
+        }
+        let same = same_scan_source(&self.source, &src);
+        if self.tree.is_some() && same {
+            // Scan clicked again on the same source: keep the current folder like Rescan did.
+            self.pending_path = self.tree.as_ref().map(|t| t.path(self.cur_folder));
+        } else {
             self.pending_path = None;
-            self.scan_error = None;
-            self.last_input_path = self.target_input.text.clone();
-            if self.headless_sync {
-                self.sync_scan();
-            } else {
-                self.start_scan();
-            }
-            return;
         }
-        let raw = self
-            .target_input
-            .text
-            .trim()
-            .trim_matches('"')
-            .trim()
-            .to_string();
-        if raw.is_empty() {
-            self.scan_error = Some("Choose a drive or folder first".into());
-            return;
-        }
-        let path = PathBuf::from(&raw);
-        match std::fs::metadata(&path) {
-            Err(e) => {
-                self.scan_error = Some(format!("Cannot open {raw}: {e}"));
-                return;
-            }
-            Ok(m) if !m.is_dir() => {
-                self.scan_error = Some(format!("Not a folder: {raw}"));
-                return;
-            }
-            Ok(_) => {}
-        }
-        self.target = path.clone();
-        self.source = ScanSource::Directory(path);
-        self.pending_path = None;
+        self.source = src;
+        self.target = self.source.primary_path();
         self.scan_error = None;
-        self.last_input_path = raw;
+        self.last_input_path = self.target_input.text.clone();
         if self.headless_sync {
             self.sync_scan();
         } else {
@@ -1957,6 +1999,22 @@ fn mft_root_name(path: &std::path::Path) -> String {
         format!("{}:\\", bytes[0].to_ascii_uppercase() as char)
     } else {
         "MFT".to_string()
+    }
+}
+
+fn same_scan_source(a: &ScanSource, b: &ScanSource) -> bool {
+    match (a, b) {
+        (ScanSource::Directory(x), ScanSource::Directory(y)) => {
+            x == y
+                || match (std::fs::canonicalize(x), std::fs::canonicalize(y)) {
+                    (Ok(cx), Ok(cy)) => cx == cy,
+                    _ => false,
+                }
+        }
+        (ScanSource::Multiple(x), ScanSource::Multiple(y)) => x == y,
+        (ScanSource::MftFile(x), ScanSource::MftFile(y))
+        | (ScanSource::CsvFile(x), ScanSource::CsvFile(y)) => x == y,
+        _ => false,
     }
 }
 

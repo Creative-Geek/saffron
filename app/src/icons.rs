@@ -140,18 +140,6 @@ pub static SEARCH: Icon = Icon {
     body: r##"<circle cx="6.75" cy="6.75" r="4.25" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M10.1 10.1l3.6 3.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"##,
 };
 
-pub static REFRESH: Icon = Icon {
-    name: "refresh",
-    view: 16.0,
-    body: r##"<path d="M13 8a5 5 0 1 1-1.5-3.55M13 2.5V5.2h-2.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
-};
-
-pub static PLUS: Icon = Icon {
-    name: "plus",
-    view: 16.0,
-    body: r##"<path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"##,
-};
-
 pub static TYPE_LIST: Icon = Icon {
     name: "type-list",
     view: 16.0,

@@ -129,6 +129,7 @@ pub fn trash_label() -> &'static str {
 pub const WIN_W: f32 = 1440.0;
 pub const WIN_H: f32 = 900.0;
 pub const HEADER_H: f32 = 42.0;
+pub const SCAN_BAR_H: f32 = 86.0;
 pub const CRUMBS_H: f32 = 28.0;
 pub const FOOTER_H: f32 = 28.0;
 pub const TYPES_W: f32 = 340.0;

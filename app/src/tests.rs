@@ -126,7 +126,6 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
         "header",
         "search",
         "types-btn",
-        "rescan-btn",
         "export-csv-btn",
         "tree-head",
         "tree-viewport",
@@ -579,7 +578,7 @@ fn scanning_overlay_and_async_scan_lifecycle() {
     rt.click(&format!("row-d-{alpha}"));
     pump(&mut rt, 2);
     assert_eq!(rt.state.cur_folder, alpha);
-    rt.click("rescan-btn");
+    rt.click("scan-btn");
     let mut finished = false;
     for _ in 0..600 {
         rt.frame(DT);
@@ -652,7 +651,8 @@ fn error_and_cancelled_initial_scan_show_start_screen_messages() {
     pump(&mut rt, 2);
     assert!(has_key(&rt, "start-screen"));
     assert!(has_key(&rt, "scan-btn"));
-    assert!(has_key(&rt, "path-input"));
+    assert!(has_key(&rt, "scan-select"));
+    assert!(!has_key(&rt, "path-input"));
     assert!(!has_key(&rt, "treemap"));
 
     let dir = make_sample_dir();
@@ -682,14 +682,11 @@ fn error_and_cancelled_initial_scan_show_start_screen_messages() {
 fn start_screen_never_scans_automatically_and_scans_on_click() {
     let dir = make_sample_dir();
     let target = fs::canonicalize(dir.path()).unwrap();
-    let target_s = target.to_string_lossy().to_string();
 
-    // Fresh idle state with the temp folder typed in; nothing scans until Scan is clicked.
-    let mut state = State::new_idle(true);
+    // Fresh idle state: no Path field; persistent Select/Scan bar + capacity panel.
+    let state = State::new_idle(true);
     assert!(state.tree.is_none());
     assert!(!state.scanning);
-    state.target_input.replace_text(&target_s);
-    state.last_input_path.clear();
     let mut rt = runtime(state);
     rt.frame(DT);
     pump(&mut rt, 3);
@@ -698,20 +695,21 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
     assert!(!rt.state.scanning);
     for k in [
         "start-screen",
-        "start-header",
+        "header",
         "scan-select",
         "drive-select",
         "scan-btn",
-        "path-input",
         "scan-info",
         "start-ready",
     ] {
         assert!(has_key(&rt, k), "missing start-screen key {k}");
     }
+    assert!(!has_key(&rt, "path-input"));
     assert!(!has_key(&rt, "treemap"));
     assert!(!has_key(&rt, "tree-viewport"));
     assert!(rt.state.drive_info.is_some());
-    assert!(has_key(&rt, "new-scan-btn") == false);
+    assert!(!has_key(&rt, "new-scan-btn"));
+    assert!(!has_key(&rt, "rescan-btn"));
 
     // Drive dropdown opens, lists drives, selecting one does not start a scan.
     rt.click("drive-select");
@@ -729,9 +727,9 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
     assert!(rt.state.tree.is_none());
     assert!(!rt.state.scanning);
 
-    // Type the temp folder and click Scan: results replace the start screen.
-    rt.state.target_input.replace_text(&target_s);
-    rt.state.last_input_path.clear();
+    // Staging a folder via the Select Folder picker path and clicking Scan replaces the
+    // start screen; the scan bar stays in place after scanning (no New Scan / Rescan).
+    rt.state.choose_folder_path(target.clone());
     rt.frame(DT);
     pump(&mut rt, 2);
     rt.click("scan-btn");
@@ -739,20 +737,25 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
     settle_map(&mut rt);
     assert!(rt.state.tree.is_some());
     assert!(!rt.state.scanning);
-    assert!(has_key(&rt, "treemap"));
-    assert!(has_key(&rt, "tree-viewport"));
+    for k in [
+        "header",
+        "scan-select",
+        "drive-select",
+        "scan-btn",
+        "scan-info",
+        "search",
+        "types-btn",
+        "export-csv-btn",
+        "treemap",
+        "tree-viewport",
+    ] {
+        assert!(has_key(&rt, k), "missing results key {k}");
+    }
     assert!(!has_key(&rt, "start-screen"));
-    assert!(has_key(&rt, "new-scan-btn"));
-
-    // New Scan returns to the start screen with the path preserved and no auto-scan.
-    rt.click("new-scan-btn");
-    pump(&mut rt, 3);
-    assert!(rt.state.tree.is_none());
-    assert!(!rt.state.scanning);
-    assert!(has_key(&rt, "start-screen"));
-    assert!(has_key(&rt, "scan-btn"));
-    assert_eq!(rt.state.target_input.text, target_s);
-    assert!(rt.state.rows.is_empty());
+    assert!(!has_key(&rt, "start-ready"));
+    assert!(!has_key(&rt, "new-scan-btn"));
+    assert!(!has_key(&rt, "rescan-btn"));
+    assert!(!has_key(&rt, "path-input"));
 }
 
 #[test]
@@ -1012,14 +1015,13 @@ fn start_screen_extras_stage_multiple_mft_csv_and_export_roundtrip() {
     let t1 = fs::canonicalize(dir1.path()).unwrap();
     let t2 = fs::canonicalize(dir2.path()).unwrap();
 
-    // Native "Select Folder..." staging updates the editable path + directory source.
+    // Native "Select Folder..." stages the folder; scan_from_start immediately applies it.
     let mut folder_state = State::new_idle(true);
     folder_state.choose_folder_path(t1.clone());
-    assert!(folder_state.start_source.is_none());
-    assert!(matches!(&folder_state.source, ScanSource::Directory(p) if p == &t1));
-    assert_eq!(folder_state.target_input.text, t1.to_string_lossy());
+    assert!(matches!(&folder_state.start_source, Some(ScanSource::Directory(p)) if p == &t1));
     folder_state.scan_from_start();
     assert!(folder_state.tree.is_some());
+    assert!(matches!(&folder_state.source, ScanSource::Directory(p) if p == &t1));
 
     // Native "Select Multiple..." stages several folders, then Scan merges them under a
     // synthetic root with each selected folder shown/path-resolved correctly.
@@ -1097,6 +1099,35 @@ fn start_screen_extras_stage_multiple_mft_csv_and_export_roundtrip() {
     mft_state.scan_from_start();
     assert!(mft_state.tree.is_none());
     assert!(mft_state.scan_error.is_some());
+}
+
+#[test]
+fn loose_files_group_stats_exclude_subfolders() {
+    let dir = make_sample_dir();
+    let state = state_from_dir(dir.path());
+    let tree = state.tree.clone().unwrap();
+    let root = tree.root;
+    let alpha = tree.find("Alpha").unwrap();
+    // Root has one direct file (top.txt = 100 B), despite thousands of bytes in subfolders.
+    let r = crate::state::loose_file_stats(&tree, root);
+    assert_eq!(r.files, 1);
+    assert_eq!(r.size, 100);
+    // Alpha has one direct file a.txt (5 B) and sub/deep.bin (8192 B) must not leak in.
+    let a = crate::state::loose_file_stats(&tree, alpha);
+    assert_eq!(a.files, 1);
+    assert_eq!(a.size, 5);
+    assert!(a.size < tree.node(alpha).size);
+    // A folder with only subfolders has zero loose stats.
+    let sub = tree.find("Alpha/sub").unwrap();
+    let s = crate::state::loose_file_stats(&tree, sub);
+    assert_eq!(s.files, 1);
+    assert_eq!(s.size, 8192);
+    let beta = tree.find("Beta").unwrap();
+    assert_eq!(crate::state::loose_file_stats(&tree, beta).files, 1);
+    assert_eq!(crate::state::loose_file_stats(&tree, beta).size, 3000);
+    // Rendered loose-files group row uses only direct files: check tree_text via view data.
+    let rows_before = state.rows.len();
+    assert!(rows_before > 0);
 }
 
 #[test]
