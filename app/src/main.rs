@@ -1,0 +1,319 @@
+//! saffron — native Rune UI on the saffron-engine scan engine.
+//!
+//! Run: `saffron [path]` (defaults to the current directory).
+//! Headless checks (Rune debug tooling):
+//!   saffron /usr --snap out.png --scale 2 --settle
+//!   saffron /usr --snap out-folder.png --scale 2 --scene folder --settle
+//!   saffron /usr --tree out-tree.json --scene folder
+//!   cargo test -p saffron
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod actions;
+#[allow(unsafe_code)]
+mod drives;
+mod icons;
+#[allow(unsafe_code)]
+mod remove;
+mod state;
+#[cfg(test)]
+mod tests;
+mod util;
+mod view;
+
+use std::path::PathBuf;
+
+use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
+use saffron_engine::ProgressSnapshot;
+
+use state::State;
+use util::{WIN_H, WIN_W};
+
+fn is_headless_run() -> bool {
+    std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap"
+                | "--tree"
+                | "--script"
+                | "--trace"
+                | "--list-scenes"
+                | "--list-windows"
+                | "--strip"
+                | "--video"
+                | "--html"
+                | "--desktop"
+                | "--out"
+        )
+    })
+}
+
+fn from_env() -> State {
+    let extra = rune::extra_args().to_vec();
+    let mut target: Option<String> = None;
+    let mut method = saffron_engine::Method::Auto;
+    let mut i = 0;
+    while i < extra.len() {
+        let a = &extra[i];
+        if a == "--path" {
+            if let Some(v) = extra.get(i + 1) {
+                target = Some(v.clone());
+                i += 2;
+                continue;
+            }
+        } else if a == "--method" {
+            if let Some(v) = extra.get(i + 1) {
+                method = match v.as_str() {
+                    "mft" => saffron_engine::Method::Mft,
+                    "walk" => saffron_engine::Method::Walk,
+                    _ => saffron_engine::Method::Auto,
+                };
+                i += 2;
+                continue;
+            }
+        } else if !a.starts_with('-') && target.is_none() {
+            target = Some(a.clone());
+        }
+        i += 1;
+    }
+    let headless = is_headless_run();
+    let s = match target {
+        Some(t) => {
+            let path = PathBuf::from(t);
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let mut s = State::new(path, headless);
+            s.scan_method_pref = method;
+            if headless {
+                s.sync_scan();
+            }
+            s
+        }
+        None => {
+            // No path given: open on the Ready-to-Scan screen; never scan automatically.
+            let mut s = State::new_idle(headless);
+            s.scan_method_pref = method;
+            s
+        }
+    };
+    s
+}
+
+fn setup(s: &mut State, waker: Waker) {
+    s.waker = Some(waker);
+    if s.needs_scan {
+        s.needs_scan = false;
+        s.start_scan();
+    }
+}
+
+fn poll(s: &mut State, t: f64, _tx: &mut Tx) -> bool {
+    s.tick(t)
+}
+
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        if s.confirm_delete.is_some() {
+            s.close_delete_confirm();
+            return true;
+        }
+        if s.context_menu.is_some() {
+            s.close_context_menu();
+            return true;
+        }
+        if s.properties_node.is_some() {
+            s.close_properties();
+            return true;
+        }
+    }
+    if tx.text_focused() {
+        if matches!(ev.key, Key::Escape) {
+            s.close_search();
+            tx.blur();
+            return true;
+        }
+        return false;
+    }
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    match &ev.key {
+        Key::Text(t) if t == "/" => {
+            tx.focus("search", true);
+            true
+        }
+        Key::Down => s.move_cursor(1, tx),
+        Key::Up => s.move_cursor(-1, tx),
+        Key::Enter => s.activate_cursor(tx),
+        Key::Backspace => s.go_up(tx),
+        Key::Left => s.navigate_left(tx),
+        Key::Right => s.expand_selected(tx),
+        Key::Delete => s.request_delete(ev.mods.shift),
+        Key::Escape => {
+            if s.search_open {
+                s.close_search();
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+// ── headless scenes ────────────────────────────────────────────────────────────────────────
+
+fn scene_folder(s: &mut State) {
+    let Some(tree) = s.tree.clone() else {
+        return;
+    };
+    let dirs = tree.top_dirs(tree.root, 3);
+    let target = dirs
+        .get(1)
+        .or_else(|| dirs.first())
+        .copied()
+        .unwrap_or(tree.root);
+    for id in tree.path_nodes(target) {
+        if tree.node(id).is_dir {
+            s.expanded.insert(id);
+        }
+    }
+    s.reveal_node_sync(target);
+    s.files_open.insert(target);
+    s.rebuild_rows();
+    s.rebuild_map_if_ready();
+}
+
+fn scene_file(s: &mut State) {
+    let Some(tree) = s.tree.clone() else {
+        return;
+    };
+    if let Some(&id) = tree.top_files(tree.root, 1).first() {
+        s.reveal_node_sync(id);
+        s.rebuild_map_if_ready();
+    }
+}
+
+fn scene_hover(s: &mut State) {
+    s.set_demo_hover();
+}
+
+fn scene_search(s: &mut State) {
+    s.search_sync("lib");
+}
+
+fn scene_scanning(s: &mut State) {
+    s.tree = None;
+    s.scanning = true;
+    s.scan_error = None;
+    s.base = None;
+    s.tiles.clear();
+    s.labels.clear();
+    s.sel_tile = None;
+    s.rows.clear();
+    s.close_search();
+    s.progress_snapshot = ProgressSnapshot {
+        files: 48_213,
+        dirs: 2_411,
+        bytes: 41_234_567_890,
+        allocated: 42_000_000_000,
+        errors: 0,
+        io_bytes: 0,
+        elapsed_ms: 4_250.0,
+        done: false,
+    };
+}
+
+fn scene_types_hidden(s: &mut State) {
+    s.show_types = false;
+}
+
+fn scene_context(s: &mut State) {
+    scene_file(s);
+    let id = s.selected;
+    s.open_context_menu(id, 640.0, 360.0);
+}
+
+fn scene_properties(s: &mut State) {
+    scene_file(s);
+    let id = s.selected;
+    s.context_properties(id);
+}
+
+fn scene_delete(s: &mut State) {
+    scene_file(s);
+    let _ = s.request_delete(false);
+}
+
+fn scene_files(s: &mut State) {
+    let Some(tree) = s.tree.clone() else {
+        return;
+    };
+    s.reveal_node_sync(tree.root);
+    s.files_open.insert(tree.root);
+    s.rebuild_rows();
+    s.rebuild_map_if_ready();
+}
+
+fn scene_start(s: &mut State) {
+    s.return_to_start();
+}
+
+fn scene_start_picker(s: &mut State) {
+    s.return_to_start();
+    s.picker_open = true;
+}
+
+fn scene_selected_root(s: &mut State) {
+    let Some(tree) = s.tree.clone() else {
+        return;
+    };
+    s.reveal_node_sync(tree.root);
+    s.rebuild_map_if_ready();
+}
+
+fn main() {
+    // Windows: always try to elevate at launch; if UAC is declined, keep running unelevated and
+    // let the engine fall back from MFT to the directory walker. Headless tooling runs never
+    // prompt. The elevated child carries `--elevated` so it never relaunches recursively.
+    #[cfg(windows)]
+    if !is_headless_run() {
+        crate::actions::ensure_elevated_or_continue();
+    }
+    // Brand window/taskbar icon (Windows/Linux/macOS). The Windows .exe resource is embedded
+    // by build.rs when the MSVC resource compiler is available.
+    let _ = rune::set_app_icon(include_bytes!("../assets/icon-256.png"));
+    let app = rune::App::new(app_spec());
+    // Rune's pinned direct-DX12 backend on Windows corrupts frames on some machines
+    // (`set_bind_group called before set_pipeline`). Keep Windows windows on the CPU painter
+    // (the same renderer verified by our headless snapshots); `RUNE_CPU_FIRST=auto` still
+    // overrides this at launch for GPU testing.
+    #[cfg(target_os = "windows")]
+    let app = app.cpu_first(rune::CpuFirst::Only);
+    app.run();
+}
+
+fn app_spec() -> AppSpec<State> {
+    AppSpec {
+        scenes: &[
+            ("start", scene_start),
+            ("start-picker", scene_start_picker),
+            ("folder", scene_folder),
+            ("file", scene_file),
+            ("hover", scene_hover),
+            ("search", scene_search),
+            ("scanning", scene_scanning),
+            ("types-hidden", scene_types_hidden),
+            ("context", scene_context),
+            ("properties", scene_properties),
+            ("delete", scene_delete),
+            ("files", scene_files),
+            ("root", scene_selected_root),
+        ],
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new(util::APP_NAME, (WIN_W, WIN_H), from_env, view::view)
+    }
+}

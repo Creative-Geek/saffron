@@ -1,0 +1,274 @@
+//! OS integration actions triggered only by explicit user commands (context menu, keyboard):
+//! reveal/select in the system file manager, open a folder or file, and the exact Windows
+//! Explorer command-line quoting (paths with spaces must be quoted individually).
+
+use std::process::Command;
+
+/// The argument passed to `explorer.exe` to select `path` in its parent folder.
+/// Explorer expects the `/select,` switch followed by the quoted path — quoting the whole
+/// argument (`"/select,C:\Users\Jane Doe\file"`) makes Explorer fall back to Documents when
+/// the path contains spaces.
+#[allow(dead_code)]
+pub fn windows_reveal_arg(path: &str) -> String {
+    // A drive root like `C:\` ends with a backslash; quoting it would let a Windows parser
+    // treat the trailing `\"` as an escape, and it has no spaces anyway.
+    if path.len() <= 3 && path.ends_with("\\") {
+        format!("/select,{path}")
+    } else {
+        format!("/select,\"{path}\"")
+    }
+}
+
+/// The argument passed to `explorer.exe` to open a folder.
+#[allow(dead_code)]
+pub fn windows_open_arg(path: &str) -> String {
+    if path.len() <= 3 && path.ends_with("\\") {
+        path.to_string()
+    } else {
+        format!("\"{path}\"")
+    }
+}
+
+/// Quote one argument for a Windows child-process command line (CommandLineToArgvW rules).
+#[allow(dead_code)]
+pub fn windows_quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    // Backslashes before the closing quote must be doubled.
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Build the `lpParameters` string for relaunching this app with the same arguments.
+#[allow(dead_code)]
+pub fn windows_relaunch_params(args: &[String]) -> String {
+    args.iter()
+        .map(|a| windows_quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Select a file/folder in the OS file manager. Never opens or deletes anything.
+pub fn reveal_in_file_manager(path: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        Command::new("explorer.exe")
+            .raw_arg(windows_reveal_arg(path))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        Command::new("open")
+            .args(["-R", path])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::Stdio;
+        let parent = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new(path));
+        Command::new("xdg-open")
+            .arg(parent)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Open a folder in the system file manager.
+pub fn open_folder_in_file_manager(path: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        Command::new("explorer.exe")
+            .raw_arg(windows_open_arg(path))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        open_with_default(path)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        open_with_default(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Open a file (or folder) with the OS default application.
+pub fn open_with_default(path: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Path;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        fn wide(s: &str) -> Vec<u16> {
+            Path::new(s)
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect()
+        }
+        let op = wide("open");
+        let file = wide(path);
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        (res as isize) > 32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        Command::new("open")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::Stdio;
+        Command::new("xdg-open")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// On Windows, always attempt to relaunch the app elevated (UAC) with the same arguments.
+/// If the user grants elevation, the elevated instance takes over and this process exits.
+/// If elevation is declined or unavailable, return so the app continues unelevated and the
+/// engine falls back from MFT to the directory walker. `--elevated` marks the relaunched child
+/// so it never loops; already-elevated processes return immediately.
+#[cfg(windows)]
+pub fn ensure_elevated_or_continue() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        Path::new(s)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    }
+
+    let mut args_os: Vec<_> = std::env::args_os().collect();
+    if args_os.iter().skip(1).any(|a| a == "--elevated") {
+        return;
+    }
+    if unsafe { IsUserAnAdmin() } != 0 {
+        return;
+    }
+    let Some(exe_arg) = args_os.first().cloned() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().into_owned();
+    let mut args: Vec<String> = args_os
+        .drain(1..)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    args.push("--elevated".to_string());
+    let params = windows_relaunch_params(&args);
+    let verb = wide("runas");
+    let file = wide(&exe_str);
+    let params_w = if params.is_empty() {
+        None
+    } else {
+        Some(wide(&params))
+    };
+    let cwd_w = std::env::current_dir()
+        .ok()
+        .map(|d| wide(&d.to_string_lossy()));
+    let _ = exe_arg;
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            cwd_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) > 32 {
+        // Elevated instance is starting; hand over to it.
+        std::process::exit(0);
+    }
+    // Permission denied / UAC cancelled / elevation unavailable: keep running unelevated.
+}

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["app", "crates/engine"]
+
+[workspace.dependencies]
+# Rune is pre-release: pin an exact dev rev (dev is never rewritten) and keep every
+# patch entry below at the same rev. Check Rune's root Cargo.toml for the current patch
+# list before bumping.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5aacf29719c820e6a79e45160fad241df2c5197e", default-features = true }
+saffron-engine = { path = "crates/engine" }
+
+# Keep the engine optimized in debug builds: the UI does treemap layout/raster and scans
+# on background threads, and unoptimized engine code made debug development sluggish.
+[profile.dev.package.saffron-engine]
+opt-level = 2
+
+[patch.crates-io]
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "5aacf29719c820e6a79e45160fad241df2c5197e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5aacf29719c820e6a79e45160fad241df2c5197e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "5aacf29719c820e6a79e45160fad241df2c5197e" }

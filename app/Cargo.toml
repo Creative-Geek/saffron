@@ -1,0 +1,30 @@
+[package]
+name = "saffron"
+version = "0.1.0"
+edition = "2024"
+description = "Saffron — fast disk usage explorer: native Rune UI and scan engine"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "saffron"
+path = "src/main.rs"
+
+[features]
+# Release builds omit Rune's headless CLI unless this is enabled (debug builds include it).
+tooling = ["rune/tooling"]
+
+[dependencies]
+rune = { workspace = true, features = ["native-file-dialog"] }
+saffron-engine = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

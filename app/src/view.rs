@@ -1,0 +1,2221 @@
+//! Rune view for saffron: start screen, neutral desktop-style chrome, tree table with
+//! icons, full-width cached treemap, resizable extensions panel, status bar, context menu,
+//! properties dialog, search popup, tooltip and scanning overlay.
+
+use std::borrow::Cow;
+
+use rune::tok::type_;
+use rune::{
+    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, GrowthSpec, Icon, Phase, PointerEvent,
+    PointerPress, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text, text_input,
+};
+use saffron_engine::SortKey;
+use saffron_engine::treemap;
+
+use crate::icons;
+use crate::state::{Basis, DepthMode, MapLabel, RowKind, ScanSource, State, row_key};
+use crate::util::*;
+
+fn body_style() -> TextStyle {
+    TextStyle::new(12.5, 400.0)
+}
+fn small_style() -> TextStyle {
+    TextStyle::new(11.5, 400.0)
+}
+fn small_bold() -> TextStyle {
+    TextStyle::new(11.5, 600.0)
+}
+fn bold_style() -> TextStyle {
+    TextStyle::new(12.5, 600.0)
+}
+fn dir_style() -> TextStyle {
+    TextStyle::new(12.5, 500.0)
+}
+fn title_style() -> TextStyle {
+    TextStyle::new(14.5, 700.0)
+}
+fn label_style() -> TextStyle {
+    TextStyle::new(10.5, 500.0)
+}
+
+fn black_alpha(a: f32) -> Color {
+    Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a,
+    }
+}
+
+fn divider() -> El {
+    el().w_full().h(1.0).fill(DIVIDER)
+}
+
+fn button_style(e: El, active: bool) -> El {
+    e.role("button")
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .justify_center()
+        .radius(4.0)
+        .fill(if active { PANEL3 } else { PANEL2 })
+        .border(1.0, if active { rgb(0x8c8c95) } else { BORDER })
+        .hover_fill(if active { rgb(0x4a4a54) } else { rgb(0x41414b) })
+}
+
+fn button(key: &str, label: &str, active: bool) -> El {
+    button_style(el().key(key), active).child(text(label).font(small_bold()).color(if active {
+        Color::WHITE
+    } else {
+        TEXT
+    }))
+}
+
+fn icon_button(key: &str, ic: &'static Icon, label: &str, active: bool) -> El {
+    button_style(el().key(key), active)
+        .child(icon(ic, 14.0).color(if active { Color::WHITE } else { DIM }))
+        .child(
+            text(label)
+                .font(small_bold())
+                .color(if active { Color::WHITE } else { TEXT }),
+        )
+}
+
+fn seg_button(key: &str, label: &str, active: bool) -> El {
+    el().key(key)
+        .role("button")
+        .h(21.0)
+        .px(8.0)
+        .center()
+        .radius(3.0)
+        .fill(if active { PANEL3 } else { PANEL })
+        .border(1.0, if active { rgb(0x8c8c95) } else { DIVIDER })
+        .hover_fill(if active { rgb(0x4a4a54) } else { rgb(0x41414b) })
+        .child(
+            text(label)
+                .font(if active { small_bold() } else { small_style() })
+                .color(if active { Color::WHITE } else { DIM }),
+        )
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    if s.tree.is_none() {
+        let mut root = start_screen(s).on_layout(|s: &mut State, rect: [f32; 4]| {
+            if (s.win_w - rect[2]).abs() > 0.5 || (s.win_h - rect[3]).abs() > 0.5 {
+                s.win_w = rect[2];
+                s.win_h = rect[3];
+            }
+        });
+        if s.scanning {
+            root = root.child(scanning_overlay(s));
+        }
+        if let Some(props) = properties_dialog(s) {
+            root = root.child(props);
+        }
+        if let Some(del) = delete_confirm_dialog(s) {
+            root = root.child(del);
+        }
+        return root;
+    }
+
+    let win_w = cx.window_width();
+    let types_max = (win_w * TYPES_MAX_FRAC).max(TYPES_MIN_W);
+    let types_w = s.types_w.clamp(TYPES_MIN_W, types_max);
+    let main_h = (cx.window_height() - HEADER_H - CRUMBS_H - FOOTER_H - 3.0).max(120.0);
+    let tree_h = ((main_h - SPLITTER_H) * s.split_frac)
+        .round()
+        .clamp(60.0, (main_h - SPLITTER_H - 90.0).max(60.0));
+
+    let mut root = col()
+        .key("app")
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            if (s.win_w - rect[2]).abs() > 0.5 || (s.win_h - rect[3]).abs() > 0.5 {
+                s.win_w = rect[2];
+                s.win_h = rect[3];
+            }
+        })
+        .child(header(s))
+        .child(divider())
+        .child(crumbs(s))
+        .child(divider());
+
+    // Results layout: tree + resizable extensions panel side by side on top; the treemap spans
+    // the full window width below both the tree and the extensions panel.
+    let main = {
+        let mut top = row()
+            .key("top-row")
+            .w_full()
+            .h(tree_h)
+            .min_h(0.0)
+            .child(tree_pane(s));
+        if s.show_types {
+            top = top.child(types_splitter(s)).child(types_panel(s, types_w));
+        }
+        col()
+            .key("main")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .on_layout(|s: &mut State, rect: [f32; 4]| {
+                if (s.main_h - rect[3]).abs() > 0.5 {
+                    s.main_h = rect[3];
+                }
+            })
+            .child(top)
+            .child(splitter(s))
+            .child(map_pane(s))
+    };
+
+    root = root.child(main).child(divider()).child(footer(s));
+
+    if let Some(popup) = search_popup(s) {
+        root = root.child(popup);
+    }
+    if let Some(menu) = context_menu(s) {
+        root = root.child(menu);
+    }
+    if let Some(props) = properties_dialog(s) {
+        root = root.child(props);
+    }
+    if let Some(del) = delete_confirm_dialog(s) {
+        root = root.child(del);
+    }
+    if s.scanning {
+        root = root.child(scanning_overlay(s));
+    }
+    root
+}
+
+fn info_row(label: &str, value: String) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(label)
+                .font(small_style())
+                .color(DIM)
+                .w(96.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            text(value)
+                .font(body_style())
+                .color(TEXT)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn current_dir_hint(s: &State) -> Option<std::path::PathBuf> {
+    if let ScanSource::Directory(p) = &s.source
+        && p.is_dir()
+    {
+        return Some(p.clone());
+    }
+    let raw = s
+        .target_input
+        .text
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    let p = std::path::PathBuf::from(&raw);
+    p.is_dir().then_some(p)
+}
+
+fn picker_sep() -> El {
+    row()
+        .w_full()
+        .py(4.0)
+        .child(el().w_full().h(1.0).fill(DIVIDER))
+}
+
+fn picker_option(
+    key: &'static str,
+    ic: &'static Icon,
+    label: &'static str,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(3.0)
+        .fill(MENU)
+        .hover_fill(rgb(0x4a4a54))
+        .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+        .child(icon(ic, 15.0))
+        .child(
+            text(label)
+                .font(body_style())
+                .color(TEXT)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn file_name_string(p: &std::path::Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+fn start_screen(s: &State) -> El {
+    let brand_row = row()
+        .key("start-header")
+        .w_full()
+        .h(HEADER_H)
+        .px(14.0)
+        .gap(9.0)
+        .items_center()
+        .fill(PANEL)
+        .child(icon(&icons::BRAND, 22.0))
+        .child(text(APP_NAME).font(title_style()).color(TEXT))
+        .child(text(APP_TAGLINE).font(small_style()).color(DIM));
+
+    let raw = s
+        .target_input
+        .text
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    let selected_label = match &s.start_source {
+        Some(ScanSource::Multiple(v)) => format!("{} folders selected", v.len()),
+        Some(ScanSource::MftFile(p)) => format!("MFT file: {}", file_name_string(p)),
+        Some(ScanSource::CsvFile(p)) => format!("CSV file: {}", file_name_string(p)),
+        Some(ScanSource::Directory(p)) => p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+        None => s
+            .drives
+            .get(s.drive_index)
+            .filter(|d| d.path.eq_ignore_ascii_case(&raw))
+            .map(|d| d.label.clone())
+            .or_else(|| s.drives.get(s.drive_index).map(|d| d.label.clone()))
+            .unwrap_or_else(|| "Select a drive".to_string()),
+    };
+    let select_btn = el()
+        .key("drive-select")
+        .role("button")
+        .w(330.0)
+        .h(28.0)
+        .px(9.0)
+        .items_center()
+        .justify_between()
+        .radius(4.0)
+        .fill(PANEL2)
+        .border(1.0, BORDER)
+        .hover_fill(rgb(0x41414b))
+        .child(
+            row()
+                .gap(7.0)
+                .items_center()
+                .grow(1.0)
+                .shrink()
+                .child(icon(&icons::DRIVE, 15.0))
+                .child(
+                    text(selected_label)
+                        .font(body_style())
+                        .color(TEXT)
+                        .shrink()
+                        .truncate(),
+                ),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(DIM))
+        .on_press(|s: &mut State| s.toggle_picker());
+
+    let scan_btn = el()
+        .key("scan-btn")
+        .role("button")
+        .h(28.0)
+        .px(16.0)
+        .gap(6.0)
+        .items_center()
+        .justify_center()
+        .radius(4.0)
+        .fill(PANEL3)
+        .border(1.0, rgb(0x9898a2))
+        .hover_fill(rgb(0x55555f))
+        .child(icon(&icons::SEARCH, 14.0).color(Color::WHITE))
+        .child(text("Scan").font(bold_style()).color(Color::WHITE))
+        .on_press(|s: &mut State| s.scan_from_start());
+
+    let path_field = text_input(&s.target_input, type_::BODY)
+        .key("path-input")
+        .label("Folder or path")
+        .placeholder("Folder path, e.g. C:\\ or /home/you", DIM)
+        .color(TEXT)
+        .align_y(Align::Center)
+        .grow(1.0)
+        .shrink()
+        .h(28.0)
+        .px(8.0)
+        .radius(4.0)
+        .fill(PANEL2)
+        .border(1.0, BORDER)
+        .focus_border(ACCENT)
+        .on_edit(|s: &mut State| &mut s.target_input)
+        .on_submit(|s: &mut State, _tx: &mut Tx| s.scan_from_start());
+
+    let left_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(text("Select:").font(body_style()).color(TEXT))
+                .child(select_btn)
+                .child(scan_btn),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(text("Path:").font(body_style()).color(DIM).w(46.0))
+                .child(path_field),
+        );
+
+    let selection_display = match &s.start_source {
+        Some(ScanSource::Multiple(v)) => format!("{} folders selected", v.len()),
+        Some(ScanSource::MftFile(p)) => format!("MFT file: {}", p.display()),
+        Some(ScanSource::CsvFile(p)) => format!("CSV file: {}", p.display()),
+        _ if raw.is_empty() => "—".to_string(),
+        _ if s
+            .drives
+            .get(s.drive_index)
+            .is_some_and(|d| d.path.eq_ignore_ascii_case(&raw)) =>
+        {
+            s.drives[s.drive_index].label.clone()
+        }
+        _ => raw.clone(),
+    };
+    let total_txt = s
+        .drive_info
+        .map(|d| fmt_bytes(d.total))
+        .unwrap_or_else(|| "—".to_string());
+    let used_txt = s
+        .drive_info
+        .map(|d| format!("{} ({:.1}%)", fmt_bytes(d.used()), d.used_pct()))
+        .unwrap_or_else(|| "—".to_string());
+    let free_txt = s
+        .drive_info
+        .map(|d| format!("{} ({:.1}%)", fmt_bytes(d.free), d.free_pct()))
+        .unwrap_or_else(|| "—".to_string());
+    let info_col = col()
+        .key("scan-info")
+        .w(440.0)
+        .shrink()
+        .gap(4.0)
+        .child(info_row("Selection:", selection_display))
+        .child(info_row("Total Space:", total_txt))
+        .child(info_row("Space Used:", used_txt))
+        .child(info_row("Space Free:", free_txt));
+
+    let selection_panel = row()
+        .key("scan-select")
+        .w_full()
+        .h(96.0)
+        .px(16.0)
+        .gap(16.0)
+        .items_center()
+        .fill(PANEL)
+        .child(left_col)
+        .child(el().w(1.0).h(66.0).fill(DIVIDER))
+        .child(info_col);
+
+    let mut center = col()
+        .key("start-ready")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .child(icon(&icons::BRAND, 48.0))
+        .child(
+            text("Ready to Scan")
+                .font(TextStyle::new(22.0, 700.0))
+                .color(TEXT),
+        )
+        .child(
+            text("Choose a drive or folder above, then click Scan.")
+                .font(body_style())
+                .color(DIM),
+        );
+    if let Some(err) = &s.scan_error {
+        let cancelled = err == "Scan cancelled";
+        let msg = if cancelled {
+            "Scan cancelled — choose a drive or folder above, then click Scan.".to_string()
+        } else {
+            format!("Scan failed: {err}")
+        };
+        center =
+            center.child(
+                text(msg)
+                    .font(body_style())
+                    .color(if cancelled { TEXT } else { DANGER }),
+            );
+    } else {
+        let hint = if cfg!(windows) {
+            "Saffron asks for Administrator access on launch for the fast NTFS MFT scan. \
+             If elevation is declined, drive roots and folders use the directory walker."
+        } else {
+            "Scans run in-process with the fast parallel directory walker."
+        };
+        center = center.child(text(hint).font(small_style()).color(DIM2));
+    }
+
+    let dropdown = if s.picker_open {
+        let mut list = col()
+            .key("drive-list")
+            .anchored("drive-select", Side::Bottom, Align::Start, 4.0)
+            .w(370.0)
+            .padding(4.0)
+            .fill(MENU)
+            .border(1.0, BORDER)
+            .radius(6.0)
+            .shadow(8.0, 18.0, black_alpha(0.45));
+        if s.drives.is_empty() {
+            list = list.child(
+                row().w_full().h(30.0).px(8.0).items_center().child(
+                    text("No drives found — type a path above")
+                        .font(body_style())
+                        .color(DIM),
+                ),
+            );
+        }
+        for (i, d) in s.drives.iter().enumerate() {
+            let active = i == s.drive_index;
+            list = list.child(
+                row()
+                    .key(format!("drive-{i}"))
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .justify_between()
+                    .radius(3.0)
+                    .fill(if active { PANEL3 } else { MENU })
+                    .hover_fill(rgb(0x4a4a54))
+                    .on_press(move |s: &mut State| s.select_drive(i))
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(icon(&icons::DRIVE, 15.0))
+                            .child(
+                                text(d.label.clone())
+                                    .font(body_style())
+                                    .color(TEXT)
+                                    .shrink()
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(format!("{} free", fmt_bytes(d.free)))
+                            .font(small_style())
+                            .color(DIM),
+                    ),
+            );
+        }
+        list = list
+            .child(picker_sep())
+            .child(picker_option(
+                "pick-folder",
+                &icons::FOLDER_OPEN,
+                "Select Folder...",
+                |s: &mut State, tx: &mut Tx| {
+                    s.picker_open = false;
+                    let mut opts = FileDialogOptions::new();
+                    opts.title = "Select Folder".into();
+                    opts.directory = current_dir_hint(s);
+                    opts.confirm_label = Some("Select".into());
+                    tx.open_folder(opts, |s: &mut State, result, _tx| match result {
+                        Ok(Some(path)) => s.choose_folder_path(path),
+                        Ok(None) => {}
+                        Err(e) => s.scan_error = Some(format!("Folder dialog failed: {e}")),
+                    });
+                },
+            ))
+            .child(picker_option(
+                "pick-multi",
+                &icons::FOLDER,
+                "Select Multiple...",
+                |s: &mut State, tx: &mut Tx| {
+                    s.picker_open = false;
+                    let mut opts = FileDialogOptions::new();
+                    opts.title = "Select Folders to Scan".into();
+                    opts.directory = current_dir_hint(s);
+                    opts.confirm_label = Some("Select".into());
+                    tx.open_folders(opts, |s: &mut State, result, _tx| match result {
+                        Ok(Some(paths)) => s.choose_folders_paths(paths),
+                        Ok(None) => {}
+                        Err(e) => s.scan_error = Some(format!("Folders dialog failed: {e}")),
+                    });
+                },
+            ))
+            .child(picker_option(
+                "pick-mft",
+                &icons::DRIVE,
+                "MFT file...",
+                |s: &mut State, tx: &mut Tx| {
+                    s.picker_open = false;
+                    let mut opts = FileDialogOptions::new()
+                        .filter(
+                            "MFT dumps and NTFS images",
+                            &["mft", "bin", "img", "raw", "dd"],
+                        )
+                        .filter("All files", &["*"]);
+                    opts.title = "Open MFT File".into();
+                    opts.directory = current_dir_hint(s);
+                    tx.open_file(opts, |s: &mut State, result, _tx| match result {
+                        Ok(Some(path)) => s.choose_mft_path(path),
+                        Ok(None) => {}
+                        Err(e) => s.scan_error = Some(format!("MFT file dialog failed: {e}")),
+                    });
+                },
+            ))
+            .child(picker_option(
+                "pick-csv",
+                &icons::TYPE_LIST,
+                "CSV file...",
+                |s: &mut State, tx: &mut Tx| {
+                    s.picker_open = false;
+                    let mut opts = FileDialogOptions::new()
+                        .filter("CSV files", &["csv"])
+                        .filter("All files", &["*"]);
+                    opts.title = "Open CSV File".into();
+                    opts.directory = current_dir_hint(s);
+                    tx.open_file(opts, |s: &mut State, result, _tx| match result {
+                        Ok(Some(path)) => s.choose_csv_path(path),
+                        Ok(None) => {}
+                        Err(e) => s.scan_error = Some(format!("CSV file dialog failed: {e}")),
+                    });
+                },
+            ));
+        list
+    } else {
+        el().size(0.0, 0.0)
+    };
+
+    col()
+        .key("start-screen")
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .child(brand_row)
+        .child(divider())
+        .child(selection_panel)
+        .child(divider())
+        .child(center)
+        .child(dropdown)
+}
+
+fn header(s: &State) -> El {
+    let meta = s.meta_text();
+    let search = text_input(&s.search, type_::BODY)
+        .key("search")
+        .label("Search this scan")
+        .placeholder("Search this scan  ( / )", DIM)
+        .color(TEXT)
+        .align_y(Align::Center)
+        .w(260.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(4.0)
+        .fill(PANEL2)
+        .border(1.0, BORDER)
+        .focus_border(ACCENT)
+        .on_edit(|s: &mut State| &mut s.search)
+        .on_submit(|s: &mut State, _tx: &mut Tx| s.search_submit());
+    let types = icon_button("types-btn", &icons::TYPE_LIST, "Types", s.show_types)
+        .on_press(|s: &mut State| s.toggle_types());
+    let export_csv = icon_button("export-csv-btn", &icons::SAVE, "Export CSV", false).on_press(
+        |s: &mut State, tx: &mut Tx| {
+            let mut opts = FileDialogOptions::new().filter("CSV files", &["csv"]);
+            opts.title = "Export Scan to CSV".into();
+            opts.confirm_label = Some("Export".into());
+            opts.file_name = Some(s.suggested_csv_name());
+            tx.save_file(opts, |s: &mut State, result, _tx| match result {
+                Ok(Some(path)) => s.export_csv_to(path),
+                Ok(None) => {}
+                Err(e) => {
+                    s.toast = Some((format!("CSV export dialog failed: {e}"), s.now + 4.0));
+                }
+            });
+        },
+    );
+    let new_scan = icon_button("new-scan-btn", &icons::PLUS, "New Scan", false)
+        .on_press(|s: &mut State| s.return_to_start());
+    let rescan = icon_button("rescan-btn", &icons::REFRESH, "Rescan", false)
+        .on_press(|s: &mut State| s.rescan());
+    row()
+        .key("header")
+        .w_full()
+        .h(HEADER_H)
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .fill(PANEL)
+        .child(icon(&icons::BRAND, 20.0))
+        .child(text(APP_NAME).font(title_style()).color(TEXT))
+        .child(
+            text(meta)
+                .font(body_style())
+                .color(DIM)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(search)
+        .child(types)
+        .child(export_csv)
+        .child(new_scan)
+        .child(rescan)
+}
+
+fn crumbs(s: &State) -> El {
+    let mut r = row()
+        .key("crumbs")
+        .w_full()
+        .h(CRUMBS_H)
+        .px(12.0)
+        .gap(2.0)
+        .items_center()
+        .fill(PANEL)
+        .clip_soft(0.0);
+    let Some(tree) = &s.tree else {
+        return r;
+    };
+    let chain = tree.path_nodes(s.cur_folder);
+    for (i, id) in chain.iter().enumerate() {
+        if i > 0 {
+            r = r.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(DIM2));
+        }
+        let name = tree.node(*id).name.to_string();
+        let active = *id == s.cur_folder;
+        let id_c = *id;
+        r = r.child(
+            text(name)
+                .key(format!("crumb-{}", id_c))
+                .font(if active { bold_style() } else { body_style() })
+                .color(if active { TEXT } else { DIM })
+                .px(6.0)
+                .py(2.0)
+                .radius(3.0)
+                .hover_fill(HOVER)
+                .shrink()
+                .truncate()
+                .on_press(move |s: &mut State, tx: &mut Tx| s.reveal_node(id_c, tx)),
+        );
+    }
+    r
+}
+
+fn sort_header_cell(
+    s: &State,
+    header_key: &'static str,
+    key: SortKey,
+    width: Option<f32>,
+    label: &'static str,
+) -> El {
+    let active = s.sort_key == key;
+    let color = if active { TEXT } else { DIM };
+    let mut content = row().h_full().items_center().gap(3.0);
+    if let Some(w) = width {
+        content = content.w(w).justify_end().px(6.0);
+    } else {
+        content = content.grow(1.0).shrink().px(8.0);
+    }
+    content = content.child(text(label).font(small_bold()).color(color));
+    if active {
+        let arrow = if s.sort_desc {
+            &icons::CHEVRON_DOWN
+        } else {
+            &icons::CHEVRON_UP
+        };
+        content = content.child(icon(arrow, 10.0).color(color));
+    }
+    content
+        .key(header_key)
+        .on_press(move |s: &mut State| s.set_sort(key))
+}
+
+fn tree_pane(s: &State) -> El {
+    let head = row()
+        .key("tree-head")
+        .w_full()
+        .h(27.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(sort_header_cell(
+            s,
+            "sort-name",
+            SortKey::Name,
+            None,
+            "Name",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-pct",
+            SortKey::Size,
+            Some(COL_PCT),
+            "% of Parent",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-size",
+            SortKey::Size,
+            Some(COL_SIZE),
+            "Size",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-allocated",
+            SortKey::Allocated,
+            Some(COL_ALLOC),
+            "Allocated",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-items",
+            SortKey::Items,
+            Some(COL_ITEMS),
+            "Items",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-files",
+            SortKey::Files,
+            Some(COL_FILES),
+            "Files",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-folders",
+            SortKey::Folders,
+            Some(COL_FOLDERS),
+            "Folders",
+        ))
+        .child(sort_header_cell(
+            s,
+            "sort-modified",
+            SortKey::Modified,
+            Some(COL_MODIFIED),
+            "Modified",
+        ))
+        .child(
+            row()
+                .w(COL_ATTR)
+                .h_full()
+                .items_center()
+                .justify_end()
+                .px(6.0)
+                .child(text("Attr").font(small_bold()).color(DIM)),
+        );
+
+    let rows = col()
+        .key("tree-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            s.rows.len(),
+            ROW_H,
+            |s: &State, i| Cow::Owned(row_key(&s.rows[i])),
+            tree_row,
+        );
+    let viewport = col()
+        .key("tree-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(rows);
+    col()
+        .key("tree-pane")
+        .grow(1.0)
+        .shrink()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(PANEL)
+        .child(head)
+        .child(el().w_full().h(1.0).fill(DIVIDER))
+        .child(viewport)
+}
+
+fn num_cell(width: f32, value: String, color: Color) -> El {
+    row()
+        .w(width)
+        .h_full()
+        .items_center()
+        .justify_end()
+        .px(6.0)
+        .child(text(value).font(body_style()).color(color).truncate())
+}
+
+fn pct_cell(share: f64, label: String, selected: bool) -> El {
+    let mut cell = el().w(COL_PCT).h_full();
+    let frac = (share / 100.0).clamp(0.0, 1.0) as f32;
+    let bar_w = ((COL_PCT - 10.0) * frac).max(0.0);
+    if share >= 0.05 && bar_w > 1.0 {
+        cell = cell.child(
+            el().absolute(4.0, 6.0)
+                .w(bar_w)
+                .h(ROW_H - 12.0)
+                .radius(2.0)
+                .fill(if selected { rgb(0x3b6c9a) } else { BAR }),
+        );
+    }
+    cell.child(
+        row()
+            .absolute(0.0, 0.0)
+            .w(COL_PCT)
+            .h_full()
+            .items_center()
+            .justify_end()
+            .px(6.0)
+            .child(
+                text(label)
+                    .font(small_style())
+                    .color(if selected { Color::WHITE } else { DIM })
+                    .truncate(),
+            ),
+    )
+}
+
+fn is_drive_root_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn tree_row(s: &State, i: usize) -> El {
+    let r = s.rows[i];
+    let Some(tree) = &s.tree else {
+        return el().w_full().h(ROW_H);
+    };
+    let node = tree.node(r.node);
+    let parent_size = if node.parent != saffron_engine::NONE {
+        tree.node(node.parent).size
+    } else {
+        node.size
+    };
+    let selected = s.is_row_selected(&r);
+    let hidden = crate::state::node_hidden(node);
+    let bg = if selected { SEL } else { PANEL };
+    let hover_bg = if selected { SEL } else { HOVER };
+
+    let mut name_cell = row()
+        .grow(1.0)
+        .shrink()
+        .h_full()
+        .items_center()
+        .pl(4.0)
+        .pr(6.0);
+    // Vertical tree guide lines for ancestor levels.
+    for _ in 0..r.depth {
+        name_cell = name_cell.child(
+            row()
+                .w(15.0)
+                .h_full()
+                .justify_center()
+                .child(el().w(1.0).h_full().fill(GUIDE)),
+        );
+    }
+
+    let marker: El = match r.kind {
+        RowKind::Dir => {
+            let expanded = s.expanded.contains(&r.node);
+            let id = r.node;
+            let chev = if expanded {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            };
+            row().w(19.0).h_full().center().child(
+                el().key(format!("exp-{id}"))
+                    .size(14.0, 14.0)
+                    .center()
+                    .radius(2.0)
+                    .fill(PANEL2)
+                    .border(1.0, GUIDE)
+                    .hover_fill(PANEL3)
+                    .child(icon(chev, 9.0).color(DIM))
+                    .on_press(move |s: &mut State| s.toggle_dir(id)),
+            )
+        }
+        RowKind::FilesGroup => {
+            let open = s.files_open.contains(&r.node);
+            let id = r.node;
+            let chev = if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            };
+            row().w(19.0).h_full().center().child(
+                el().key(format!("files-exp-{id}"))
+                    .size(14.0, 14.0)
+                    .center()
+                    .radius(2.0)
+                    .fill(PANEL2)
+                    .border(1.0, GUIDE)
+                    .hover_fill(PANEL3)
+                    .child(icon(chev, 9.0).color(DIM))
+                    .on_press(move |s: &mut State| s.toggle_files(id)),
+            )
+        }
+        RowKind::File => row().w(19.0).h_full(),
+    };
+    name_cell = name_cell.child(marker);
+
+    // Folder/file icon slot: vertically centered in the row (files groups have no icon).
+    if r.kind != RowKind::FilesGroup {
+        let icon_el = match r.kind {
+            RowKind::Dir => {
+                let is_drive = r.node == tree.root && is_drive_root_name(node.name.as_ref());
+                let expanded = s.expanded.contains(&r.node);
+                let ic = if is_drive {
+                    &icons::DRIVE
+                } else if expanded {
+                    &icons::FOLDER_OPEN
+                } else {
+                    &icons::FOLDER
+                };
+                icon(ic, 16.0)
+            }
+            RowKind::File => icon(icons::file_icon(node.name.as_ref()), 16.0),
+            RowKind::FilesGroup => unreachable!(),
+        };
+        let icon_el = if hidden {
+            icon_el.opacity(if selected { 0.72 } else { 0.5 })
+        } else {
+            icon_el
+        };
+        name_cell = name_cell.child(
+            row()
+                .w(19.0)
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(icon_el),
+        );
+    }
+
+    let (label, style) = match r.kind {
+        RowKind::Dir => (node.name.to_string(), dir_style()),
+        RowKind::File => (node.name.to_string(), body_style()),
+        RowKind::FilesGroup => {
+            let direct_files = tree
+                .children(r.node)
+                .filter(|&c| !tree.node(c).is_dir)
+                .count() as u64;
+            let word = if direct_files == 1 { "File" } else { "Files" };
+            (
+                format!(
+                    "[{} {} in {}]",
+                    fmt_thousands(direct_files),
+                    word,
+                    tree.path(r.node)
+                ),
+                body_style(),
+            )
+        }
+    };
+    let text_color = if selected {
+        Color::WHITE
+    } else if hidden || r.kind == RowKind::FilesGroup {
+        DIM
+    } else {
+        TEXT
+    };
+    let text_ml = if r.kind == RowKind::FilesGroup {
+        2.0
+    } else {
+        4.0
+    };
+    name_cell = name_cell.child(
+        text(label)
+            .font(if hidden && r.kind == RowKind::Dir && !selected {
+                TextStyle::new(12.5, 400.0)
+            } else {
+                style
+            })
+            .color(text_color)
+            .shrink()
+            .truncate()
+            .ml(text_ml),
+    );
+
+    let share = if r.kind == RowKind::Dir || r.kind == RowKind::File {
+        if parent_size > 0 {
+            node.size as f64 * 100.0 / parent_size as f64
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let pct = if share >= 0.05 {
+        format!("{share:.1}%")
+    } else {
+        String::new()
+    };
+    let blank = String::new();
+    let items = if r.kind == RowKind::File {
+        blank.clone()
+    } else {
+        fmt_compact(node.files + node.dirs + u64::from(node.is_dir))
+    };
+    let files = if r.kind == RowKind::File {
+        blank.clone()
+    } else {
+        fmt_compact(node.files)
+    };
+    let folders = if r.kind == RowKind::File {
+        blank.clone()
+    } else {
+        fmt_compact(node.dirs)
+    };
+    let attr = match r.kind {
+        RowKind::File => {
+            if hidden {
+                "AH"
+            } else {
+                "A"
+            }
+        }
+        RowKind::Dir => {
+            if hidden {
+                "DH"
+            } else {
+                "D"
+            }
+        }
+        RowKind::FilesGroup => "",
+    };
+
+    let primary = if selected {
+        Color::WHITE
+    } else if hidden {
+        DIM2
+    } else {
+        TEXT
+    };
+    let secondary = if selected { Color::WHITE } else { DIM };
+
+    let shell = row()
+        .w_full()
+        .h(ROW_H)
+        .items_center()
+        .fill(bg)
+        .hover_fill(hover_bg);
+    let shell = match r.kind {
+        RowKind::Dir => {
+            let id = r.node;
+            shell
+                .on_press(move |s: &mut State, tx: &mut Tx| s.select_node(id, tx))
+                .on_double_press(move |s: &mut State| s.toggle_dir(id))
+                .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                    s.open_context_menu(id, p.x, p.y)
+                })
+        }
+        RowKind::File => {
+            let id = r.node;
+            shell
+                .on_press(move |s: &mut State, tx: &mut Tx| s.select_file(id, tx))
+                .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                    s.open_context_menu(id, p.x, p.y)
+                })
+        }
+        RowKind::FilesGroup => {
+            let id = r.node;
+            shell
+                .on_press(move |s: &mut State, tx: &mut Tx| s.select_group(id, tx))
+                .on_double_press(move |s: &mut State| s.toggle_files(id))
+                .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+                    s.open_context_menu(id, p.x, p.y)
+                })
+        }
+    };
+    shell
+        .child(name_cell)
+        .child(pct_cell(share, pct, selected))
+        .child(num_cell(COL_SIZE, fmt_bytes(node.size), primary))
+        .child(num_cell(COL_ALLOC, fmt_bytes(node.allocated), secondary))
+        .child(num_cell(COL_ITEMS, items, secondary))
+        .child(num_cell(COL_FILES, files, secondary))
+        .child(num_cell(COL_FOLDERS, folders, secondary))
+        .child(num_cell(
+            COL_MODIFIED,
+            fmt_time(node.modified_unix()),
+            secondary,
+        ))
+        .child(num_cell(COL_ATTR, attr.to_string(), secondary))
+}
+
+fn splitter(s: &State) -> El {
+    let _ = s;
+    el().key("splitter")
+        .w_full()
+        .h(SPLITTER_H)
+        .fill(BORDER)
+        .hover_fill(rgb(0x8c8c95))
+        .cursor(Cursor::ResizeRow)
+        .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                s.split_start = s.split_frac;
+                s.dragging_split = true;
+            }
+            Phase::Move => {
+                let delta = d.dy / s.main_h.max(1.0);
+                s.split_frac = (s.split_start + delta).clamp(0.15, 0.85);
+                s.dragging_split = true;
+            }
+            Phase::Up => {
+                s.finish_split_drag();
+            }
+        })
+}
+
+fn types_splitter(s: &State) -> El {
+    let _ = s;
+    el().key("types-splitter")
+        .w(SPLITTER_H)
+        .h_full()
+        .fill(DIVIDER)
+        .hover_fill(rgb(0x8c8c95))
+        .cursor(Cursor::ResizeColumn)
+        .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                s.types_drag_start_w = s.types_w;
+            }
+            Phase::Move => {
+                let max = (s.win_w * TYPES_MAX_FRAC).max(TYPES_MIN_W);
+                s.types_w = (s.types_drag_start_w - d.dx).clamp(TYPES_MIN_W, max);
+            }
+            Phase::Up => {}
+        })
+}
+
+fn map_pane(s: &State) -> El {
+    col()
+        .key("map-pane")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(MAP_BG)
+        .child(map_element(s))
+}
+
+fn map_element(s: &State) -> El {
+    let mut m = el()
+        .key("treemap")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .on_layout(|s: &mut State, rect: [f32; 4]| s.resize_map(rect[2], rect[3]))
+        .on_pointer_move_local(|s: &mut State, p: PointerEvent, _tx: &mut Tx| {
+            if !s.map_layout_matches() {
+                return;
+            }
+            let hit = treemap::hit_test(&s.tiles, p.x, p.y);
+            if s.hover_tile != hit
+                || (s.hover_pos.0 - p.x).abs() > 0.5
+                || (s.hover_pos.1 - p.y).abs() > 0.5
+            {
+                s.hover_tile = hit;
+                s.hover_pos = (p.x, p.y);
+            }
+        })
+        .on_hover_change(|s: &mut State, inside: bool, _tx: &mut Tx| {
+            if !inside && s.hover_tile.is_some() {
+                s.hover_tile = None;
+            }
+        })
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if let Some(i) = s.hover_tile
+                && let Some(node) = s.tiles.get(i).map(|t| t.node)
+            {
+                s.reveal_node(node, tx);
+            }
+        })
+        .on_secondary_press_local(|s: &mut State, p: PointerEvent, _tx: &mut Tx| {
+            if !s.map_layout_matches() {
+                return;
+            }
+            if let Some(i) = treemap::hit_test(&s.tiles, p.x, p.y)
+                && let Some(node) = s.tiles.get(i).map(|t| t.node)
+            {
+                let wp = p.window();
+                s.open_context_menu(node, wp.x, wp.y);
+            }
+        });
+
+    if let Some(base) = &s.base {
+        m = m.child(
+            el().key("treemap-base")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels(base),
+        );
+    }
+    if s.map_layout_matches() {
+        for l in &s.labels {
+            m = m.child(map_label_el(l));
+        }
+        if s.tiles.is_empty() {
+            m = m.child(
+                row()
+                    .absolute(8.0, 8.0)
+                    .child(text("no tiles").font(body_style()).color(DIM)),
+            );
+        }
+        if let Some(t) = s.hover_tile.and_then(|i| s.tiles.get(i)) {
+            let r = t.rect;
+            m = m.child(
+                el().key("hover-overlay")
+                    .absolute(r.x as f32, r.y as f32)
+                    .size((r.w as f32).max(1.0), (r.h as f32).max(1.0))
+                    .border(1.0, Color::WHITE.alpha(0.55)),
+            );
+        }
+        if let Some(t) = s.sel_tile.and_then(|i| s.tiles.get(i)) {
+            let r = t.rect;
+            m = m.child(
+                el().key("selection-overlay")
+                    .absolute(r.x as f32, r.y as f32)
+                    .size((r.w as f32).max(1.0), (r.h as f32).max(1.0))
+                    .border(2.0, Color::WHITE),
+            );
+        }
+        if let Some(tip) = map_tooltip(s) {
+            m = m.child(tip);
+        }
+    }
+    m
+}
+
+fn map_label_el(l: &MapLabel) -> El {
+    row().absolute(l.x, l.y).w(l.w).h(l.h).items_center().child(
+        text(l.text.clone())
+            .font(label_style())
+            .color(Color::WHITE.alpha(if l.header { 0.96 } else { 0.92 }))
+            .text_shadow(0.0, 1.0, 2.0, black_alpha(0.75))
+            .truncate(),
+    )
+}
+
+fn map_tooltip(s: &State) -> Option<El> {
+    let tree = s.tree.as_ref()?;
+    let i = s.hover_tile?;
+    let t = s.tiles.get(i)?;
+    let n = tree.node(t.node);
+    let w = 330.0;
+    let h = 66.0;
+    let mut x = s.hover_pos.0 + 14.0;
+    let mut y = s.hover_pos.1 + 16.0;
+    if x + w > s.map_w - 4.0 {
+        x = s.hover_pos.0 - w - 12.0;
+    }
+    if y + h > s.map_h - 4.0 {
+        y = s.hover_pos.1 - h - 12.0;
+    }
+    let x = x.max(4.0);
+    let y = y.max(4.0);
+    let ic = if n.is_dir {
+        if t.subdivided {
+            &icons::FOLDER_OPEN
+        } else {
+            &icons::FOLDER
+        }
+    } else {
+        icons::file_icon(n.name.as_ref())
+    };
+    Some(
+        col()
+            .key("map-tip")
+            .absolute(x, y)
+            .w(w)
+            .padding(7.0)
+            .gap(3.0)
+            .radius(5.0)
+            .fill(PANEL2)
+            .border(1.0, BORDER)
+            .shadow(4.0, 12.0, black_alpha(0.4))
+            .child(
+                row().gap(6.0).items_center().child(icon(ic, 16.0)).child(
+                    text(n.name.to_string())
+                        .font(bold_style())
+                        .color(TEXT)
+                        .shrink()
+                        .truncate(),
+                ),
+            )
+            .child(
+                text(tree.path(t.node))
+                    .font(small_style())
+                    .color(DIM)
+                    .truncate(),
+            )
+            .child(
+                text(format!(
+                    "{} logical · {} allocated{}",
+                    fmt_bytes(n.size),
+                    fmt_bytes(n.allocated),
+                    if n.is_dir { " · folder" } else { "" }
+                ))
+                .font(small_style())
+                .color(TEXT)
+                .truncate(),
+            ),
+    )
+}
+
+fn types_panel(s: &State, width: f32) -> El {
+    let folder_name = s
+        .tree
+        .as_ref()
+        .map(|t| t.node(s.cur_folder).name.to_string())
+        .unwrap_or_default();
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(icon(&icons::TYPE_LIST, 14.0).color(DIM))
+        .child(text("Extensions").font(bold_style()).color(TEXT))
+        .child(
+            text(folder_name)
+                .font(small_style())
+                .color(DIM)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    let list_head = row()
+        .key("ext-head")
+        .w_full()
+        .h(24.0)
+        .px(6.0)
+        .gap(5.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(el().w(16.0))
+        .child(
+            text("Extension")
+                .font(small_bold())
+                .color(DIM)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            row()
+                .w(36.0)
+                .justify_end()
+                .child(text("%").font(small_bold()).color(DIM)),
+        )
+        .child(
+            row()
+                .w(54.0)
+                .justify_end()
+                .child(text("Size").font(small_bold()).color(DIM)),
+        )
+        .child(
+            row()
+                .w(62.0)
+                .justify_end()
+                .child(text("Allocated").font(small_bold()).color(DIM)),
+        )
+        .child(
+            row()
+                .w(40.0)
+                .justify_end()
+                .child(text("Files").font(small_bold()).color(DIM)),
+        );
+    let body: El = if s.extensions.is_empty() {
+        let msg = if s.ext_pending == Some(s.cur_folder) {
+            "computing…"
+        } else {
+            "no files"
+        };
+        col()
+            .key("ext-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .child(text(msg).font(body_style()).color(DIM))
+    } else {
+        let count = s.extensions.len().min(EXT_ROWS_CAP);
+        let rows = col()
+            .key("ext-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                24.0,
+                |_: &State, i| Cow::Owned(format!("ext-{i}")),
+                ext_row,
+            );
+        col()
+            .key("ext-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows)
+    };
+    col()
+        .key("types-panel")
+        .w(width)
+        .h_full()
+        .min_h(0.0)
+        .fill(PANEL)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(DIVIDER))
+        .child(list_head)
+        .child(divider())
+        .child(body)
+}
+
+fn ext_row(s: &State, i: usize) -> El {
+    let Some(e) = s.extensions.get(i) else {
+        return el().w_full().h(24.0);
+    };
+    let total = s
+        .tree
+        .as_ref()
+        .map(|t| t.node(s.cur_folder).size)
+        .unwrap_or(1)
+        .max(1);
+    let pct = e.size as f64 * 100.0 / total as f64;
+    let label = if e.extension.is_empty() {
+        "(none)".to_string()
+    } else {
+        format!(".{}", e.extension)
+    };
+    row()
+        .w_full()
+        .h(24.0)
+        .items_center()
+        .px(6.0)
+        .gap(5.0)
+        .hover_fill(HOVER)
+        .child(icon(icons::ext_icon(&e.extension), 16.0))
+        .child(
+            text(label)
+                .font(body_style())
+                .color(if e.extension.is_empty() { DIM } else { TEXT })
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            row().w(36.0).justify_end().child(
+                text(if pct >= 0.05 {
+                    format!("{pct:.0}%")
+                } else {
+                    String::new()
+                })
+                .font(small_style())
+                .color(DIM),
+            ),
+        )
+        .child(
+            row().w(54.0).justify_end().child(
+                text(fmt_bytes(e.size))
+                    .font(small_style())
+                    .color(TEXT)
+                    .truncate(),
+            ),
+        )
+        .child(
+            row().w(62.0).justify_end().child(
+                text(fmt_bytes(e.allocated))
+                    .font(small_style())
+                    .color(DIM)
+                    .truncate(),
+            ),
+        )
+        .child(
+            row().w(40.0).justify_end().child(
+                text(fmt_compact(e.files))
+                    .font(small_style())
+                    .color(DIM)
+                    .truncate(),
+            ),
+        )
+}
+
+fn footer(s: &State) -> El {
+    let path = s
+        .tree
+        .as_ref()
+        .map(|t| t.path(s.cur_folder))
+        .unwrap_or_default();
+    let info = s
+        .tree
+        .as_ref()
+        .map(|t| {
+            let n = t.node(s.cur_folder);
+            let mut text = format!(
+                "{} files · {} folders · {}",
+                fmt_compact(n.files),
+                fmt_compact(n.dirs),
+                fmt_bytes(n.size)
+            );
+            if s.selected != s.cur_folder {
+                let sel = t.node(s.selected);
+                text.push_str(&format!(
+                    "   |   {} — {} ({} allocated)",
+                    sel.name,
+                    fmt_bytes(sel.size),
+                    fmt_bytes(sel.allocated)
+                ));
+            }
+            text
+        })
+        .unwrap_or_default();
+    let info = match &s.toast {
+        Some((msg, _)) => msg.clone(),
+        None => info,
+    };
+
+    let mut right = row().gap(4.0).items_center();
+    right = right.child(text("Size").font(small_style()).color(DIM));
+    right = right.child(
+        seg_button("basis-logical", "Logical", s.basis == Basis::Logical)
+            .on_press(|s: &mut State| s.set_basis(Basis::Logical)),
+    );
+    right = right.child(
+        seg_button("basis-allocated", "Allocated", s.basis == Basis::Allocated)
+            .on_press(|s: &mut State| s.set_basis(Basis::Allocated)),
+    );
+    right = right.child(el().w(10.0));
+    right = right.child(text("Map depth").font(small_style()).color(DIM));
+    for d in [
+        DepthMode::One,
+        DepthMode::Two,
+        DepthMode::Three,
+        DepthMode::Four,
+        DepthMode::All,
+    ] {
+        right = right.child(
+            seg_button(d.key(), d.label(), s.depth == d)
+                .on_press(move |s: &mut State| s.set_depth(d)),
+        );
+    }
+
+    row()
+        .key("footer")
+        .w_full()
+        .h(FOOTER_H)
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .fill(PANEL)
+        .child(
+            text(path)
+                .font(body_style())
+                .color(TEXT)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            text(info)
+                .font(small_style())
+                .color(DIM)
+                .shrink()
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(right)
+}
+
+fn search_popup(s: &State) -> Option<El> {
+    let q = s.search.text.trim();
+    if !s.search_open || q.chars().count() < SEARCH_MIN_LEN {
+        return None;
+    }
+    let mut box_el = col()
+        .key("search-results")
+        .absolute((s.win_w - 612.0).max(8.0), HEADER_H + 4.0)
+        .w(600.0)
+        .fill(MENU)
+        .border(1.0, BORDER)
+        .radius(6.0)
+        .shadow(8.0, 18.0, black_alpha(0.45));
+    let stale = s
+        .search_results
+        .as_ref()
+        .map(|_| s.search_query != q || s.search_pending)
+        .unwrap_or(true);
+    if stale {
+        box_el = box_el.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(9.0)
+                .child(text("searching…").font(body_style()).color(DIM)),
+        );
+    } else if let Some(res) = &s.search_results {
+        if res.hits.is_empty() {
+            box_el = box_el.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(9.0)
+                    .child(text("no matches").font(body_style()).color(DIM)),
+            );
+        } else {
+            let count = res.hits.len();
+            let list_h = (count as f32 * 40.0).clamp(40.0, 440.0);
+            let rows = col()
+                .key("search-rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    40.0,
+                    |_: &State, i| Cow::Owned(format!("hit-{i}")),
+                    hit_row,
+                );
+            box_el = box_el.child(
+                col()
+                    .key("search-list")
+                    .w_full()
+                    .h(list_h)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(rows),
+            );
+        }
+    } else {
+        box_el = box_el.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(9.0)
+                .child(text("type to search").font(body_style()).color(DIM)),
+        );
+    }
+    Some(box_el)
+}
+
+fn hit_row(s: &State, i: usize) -> El {
+    let Some(tree) = &s.tree else {
+        return el().w_full().h(40.0);
+    };
+    let Some(res) = &s.search_results else {
+        return el().w_full().h(40.0);
+    };
+    let Some(&id) = res.hits.get(i) else {
+        return el().w_full().h(40.0);
+    };
+    let n = tree.node(id);
+    let ic = if n.is_dir {
+        &icons::FOLDER
+    } else {
+        icons::file_icon(n.name.as_ref())
+    };
+    row()
+        .w_full()
+        .h(40.0)
+        .px(10.0)
+        .gap(9.0)
+        .items_center()
+        .hover_fill(SEL)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.close_search();
+            s.reveal_node(id, tx);
+        })
+        .child(icon(ic, 16.0))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(
+                    text(n.name.to_string())
+                        .font(body_style())
+                        .color(TEXT)
+                        .truncate(),
+                )
+                .child(
+                    text(tree.path(id))
+                        .font(small_style())
+                        .color(DIM)
+                        .truncate(),
+                ),
+        )
+        .child(text(fmt_bytes(n.size)).font(body_style()).color(DIM))
+}
+
+fn context_menu_row(
+    key: &str,
+    ic: &'static Icon,
+    label: &'static str,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("menuitem")
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(9.0)
+        .items_center()
+        .radius(3.0)
+        .hover_fill(SEL)
+        .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
+        .child(icon(ic, 15.0).color(TEXT))
+        .child(
+            text(label)
+                .font(body_style())
+                .color(TEXT)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn context_sep() -> El {
+    row()
+        .w_full()
+        .py(4.0)
+        .child(el().w_full().h(1.0).fill(DIVIDER))
+}
+
+fn context_menu(s: &State) -> Option<El> {
+    let menu = s.context_menu?;
+    let tree = s.tree.as_ref()?;
+    let node = tree.node(menu.node);
+    let is_dir = node.is_dir;
+    let id = menu.node;
+
+    let backdrop = el()
+        .key("context-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(black_alpha(0.002))
+        .on_press(|s: &mut State| s.close_context_menu())
+        .on_secondary_press(|s: &mut State, _p: PointerPress, _tx: &mut Tx| s.close_context_menu());
+
+    // 6 items (28 px) + 3 separators (9 px) + panel padding (8 px) = 203 px.
+    let w = 226.0;
+    let h = 204.0;
+    let x = menu.x.min((s.win_w - w - 6.0).max(4.0)).max(4.0);
+    let y = menu.y.min((s.win_h - h - 6.0).max(4.0)).max(4.0);
+
+    let mut panel = col()
+        .key("context-menu")
+        .absolute(x, y)
+        .w(w)
+        .padding(4.0)
+        .fill(MENU)
+        .border(1.0, BORDER)
+        .radius(6.0)
+        .shadow(6.0, 18.0, black_alpha(0.5));
+
+    if is_dir {
+        panel = panel
+            .child(context_menu_row(
+                "ctx-open",
+                &icons::FOLDER_OPEN,
+                "Open in File Explorer",
+                move |s, _tx| s.context_open(id),
+            ))
+            .child(context_menu_row(
+                "ctx-reveal",
+                &icons::FOLDER_LOCATE,
+                "Open file location",
+                move |s, _tx| s.context_reveal(id),
+            ));
+    } else {
+        panel = panel
+            .child(context_menu_row(
+                "ctx-open",
+                &icons::OPEN_EXTERNAL,
+                "Open",
+                move |s, _tx| s.context_open(id),
+            ))
+            .child(context_menu_row(
+                "ctx-reveal",
+                &icons::FOLDER_LOCATE,
+                "Open file location",
+                move |s, _tx| s.context_reveal(id),
+            ));
+    }
+    panel = panel
+        .child(context_sep())
+        .child(context_menu_row(
+            "ctx-copy-path",
+            &icons::COPY,
+            "Copy path",
+            move |s, tx| s.context_copy_path(id, tx),
+        ))
+        .child(context_menu_row(
+            "ctx-copy-name",
+            &icons::COPY,
+            "Copy name",
+            move |s, tx| s.context_copy_name(id, tx),
+        ))
+        .child(context_sep())
+        .child(context_menu_row(
+            "ctx-properties",
+            &icons::INFO,
+            "Properties",
+            move |s, _tx| s.context_properties(id),
+        ))
+        .child(context_sep())
+        .child(context_menu_row(
+            "ctx-delete",
+            &icons::TRASH,
+            "Delete",
+            move |s, _tx| {
+                if !s.request_delete(false) {
+                    s.close_context_menu();
+                }
+            },
+        ));
+
+    Some(
+        col()
+            .key("context-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .child(backdrop)
+            .child(panel),
+    )
+}
+
+fn prop_row(label: &str, value: String) -> El {
+    row()
+        .w_full()
+        .items_start()
+        .gap(10.0)
+        .child(text(label).font(small_style()).color(DIM).w(104.0).shrink())
+        .child(
+            text(value)
+                .font(body_style())
+                .color(TEXT)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
+fn properties_dialog(s: &State) -> Option<El> {
+    let id = s.properties_node?;
+    let info = s.properties_info(id)?;
+    let kind = if info.is_dir { "Folder" } else { "File" };
+    let ic = if info.is_dir {
+        &icons::FOLDER
+    } else {
+        icons::file_icon(&info.name)
+    };
+
+    let backdrop = el()
+        .key("properties-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(black_alpha(0.45))
+        .on_press(|s: &mut State| s.close_properties());
+
+    let header = row()
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(icon(ic, 18.0))
+        .child(
+            text(format!("{} Properties", info.name))
+                .font(bold_style())
+                .color(TEXT)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            el().key("props-close")
+                .role("button")
+                .size(26.0, 26.0)
+                .center()
+                .radius(3.0)
+                .hover_fill(HOVER)
+                .child(icon(&icons::CLOSE, 14.0).color(DIM))
+                .on_press(|s: &mut State| s.close_properties()),
+        );
+
+    let size_line = format!("{} ({})", fmt_bytes(info.size), info.size);
+    let alloc_line = format!("{} ({})", fmt_bytes(info.allocated), info.allocated);
+    let body = col()
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .child(prop_row("Name:", info.name.clone()))
+        .child(prop_row("Path:", info.path.clone()))
+        .child(prop_row("Type:", kind.to_string()))
+        .child(prop_row("Size:", size_line))
+        .child(prop_row("Allocated:", alloc_line))
+        .child(prop_row(
+            "Contents:",
+            format!(
+                "{} items · {} files · {} folders",
+                info.items, info.files, info.folders
+            ),
+        ))
+        .child(prop_row(
+            "Modified:",
+            if info.modified.is_empty() {
+                "—".to_string()
+            } else {
+                info.modified.clone()
+            },
+        ))
+        .child(prop_row("Attributes:", info.attr.clone()));
+
+    let footer_row =
+        row().w_full().px(14.0).pb(12.0).justify_end().child(
+            button("props-ok", "Close", false).on_press(|s: &mut State| s.close_properties()),
+        );
+
+    let dialog = col()
+        .key("properties-dialog")
+        .w(520.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .radius(8.0)
+        .shadow(10.0, 24.0, black_alpha(0.55))
+        .on_press(|_: &mut State| {})
+        .child(header)
+        .child(divider())
+        .child(body)
+        .child(footer_row);
+
+    Some(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .child(backdrop)
+            .child(dialog),
+    )
+}
+
+fn destructive_button(key: &str, label: &str) -> El {
+    el().key(key)
+        .role("button")
+        .h(28.0)
+        .px(14.0)
+        .center()
+        .radius(4.0)
+        .fill(rgb(0x8f302c))
+        .border(1.0, rgb(0xb84a45))
+        .hover_fill(rgb(0xa83c37))
+        .child(text(label).font(bold_style()).color(Color::WHITE))
+}
+
+fn delete_confirm_dialog(s: &State) -> Option<El> {
+    let c = s.confirm_delete.as_ref()?;
+    let trash = trash_label();
+    let title = if c.permanent {
+        "Delete permanently?".to_string()
+    } else {
+        format!("Move to {trash}?")
+    };
+    let message = match (c.permanent, c.is_dir) {
+        (true, true) => "Delete this folder and everything inside it?".to_string(),
+        (true, false) => "Delete this file?".to_string(),
+        (false, true) => format!("Move this folder and its contents to the {trash}?"),
+        (false, false) => format!("Move this file to the {trash}?"),
+    };
+    let ic = if c.is_dir {
+        &icons::FOLDER
+    } else {
+        icons::file_icon(&c.name)
+    };
+
+    let backdrop = el()
+        .key("delete-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(black_alpha(0.5))
+        .on_press(|s: &mut State| s.close_delete_confirm());
+
+    let header = row()
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(icon(ic, 18.0))
+        .child(
+            text(title)
+                .font(bold_style())
+                .color(TEXT)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            el().key("delete-x")
+                .role("button")
+                .size(26.0, 26.0)
+                .center()
+                .radius(3.0)
+                .hover_fill(HOVER)
+                .child(icon(&icons::CLOSE, 14.0).color(DIM))
+                .on_press(|s: &mut State| s.close_delete_confirm()),
+        );
+
+    let path_box = col()
+        .key("delete-path")
+        .w_full()
+        .padding(10.0)
+        .gap(3.0)
+        .radius(4.0)
+        .fill(PANEL2)
+        .border(1.0, DIVIDER)
+        .child(text("Full path").font(small_style()).color(DIM))
+        .child(text(c.path.clone()).font(body_style()).color(TEXT));
+
+    let mut body = col()
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .child(text(message).font(body_style()).color(TEXT))
+        .child(path_box);
+    if c.permanent {
+        body = body.child(
+            text("This cannot be undone.")
+                .font(small_bold())
+                .color(DANGER),
+        );
+    }
+
+    let footer_row = row()
+        .w_full()
+        .px(14.0)
+        .pb(12.0)
+        .gap(8.0)
+        .justify_end()
+        .child(
+            button("delete-cancel", "Cancel", false)
+                .on_press(|s: &mut State| s.close_delete_confirm()),
+        )
+        .child(
+            destructive_button(
+                "delete-confirm",
+                &if c.permanent {
+                    "Delete Permanently".to_string()
+                } else {
+                    format!("Move to {trash}")
+                },
+            )
+            .on_press(|s: &mut State| s.confirm_delete()),
+        );
+
+    let dialog = col()
+        .key("delete-dialog")
+        .w(560.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .radius(8.0)
+        .shadow(10.0, 24.0, black_alpha(0.6))
+        .on_press(|_: &mut State| {})
+        .child(header)
+        .child(divider())
+        .child(body)
+        .child(footer_row);
+
+    Some(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .child(backdrop)
+            .child(dialog),
+    )
+}
+
+fn scanning_overlay(s: &State) -> El {
+    let snap = s.progress_snapshot;
+    let stats = if snap.files == 0 && snap.dirs == 0 && snap.elapsed_ms < 50.0 {
+        "starting…".to_string()
+    } else {
+        format!(
+            "{} files · {} folders · {}  ·  {:.1} s",
+            fmt_compact(snap.files),
+            fmt_compact(snap.dirs),
+            fmt_bytes(snap.bytes),
+            snap.elapsed_ms / 1000.0
+        )
+    };
+    col()
+        .key("scanning-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(black_alpha(0.55))
+        .on_press(|_: &mut State| {})
+        .child(
+            col()
+                .key("scan-box")
+                .w(520.0)
+                .padding(22.0)
+                .gap(12.0)
+                .radius(8.0)
+                .fill(PANEL2)
+                .border(1.0, BORDER)
+                .shadow(10.0, 24.0, black_alpha(0.5))
+                .child(
+                    text(format!("Scanning {}", s.source.label()))
+                        .font(title_style())
+                        .color(TEXT),
+                )
+                .child(text(stats).font(body_style()).color(DIM))
+                .child(
+                    row().w_full().justify_end().child(
+                        button("cancel-scan", "Cancel", false)
+                            .on_press(|s: &mut State| s.cancel_scan()),
+                    ),
+                ),
+        )
+}

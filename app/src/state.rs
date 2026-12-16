@@ -1,0 +1,1995 @@
+//! Application state: scan lifecycle, tree rows, treemap cache, extensions, search, splitter.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant};
+
+use rune::{Pixels, TextEdit, Waker};
+use saffron_engine::treemap::{self, Tile};
+use saffron_engine::{
+    CancelToken, ExtensionStat, HardLinks, LayoutOptions, Method, MethodUsed, NONE, NodeFilter,
+    Progress, ProgressSnapshot, Scan, ScanOptions, SearchOptions, SearchResults, SortKey, Tree,
+    WalkOptions,
+};
+
+use crate::drives::{self, DiskInfo, DriveEntry};
+use crate::util::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    Logical,
+    Allocated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthMode {
+    One,
+    Two,
+    Three,
+    Four,
+    All,
+}
+
+impl DepthMode {
+    pub fn max_depth(self) -> Option<u32> {
+        match self {
+            DepthMode::One => Some(0),
+            DepthMode::Two => Some(1),
+            DepthMode::Three => Some(2),
+            DepthMode::Four => Some(3),
+            DepthMode::All => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DepthMode::One => "1",
+            DepthMode::Two => "2",
+            DepthMode::Three => "3",
+            DepthMode::Four => "4",
+            DepthMode::All => "all",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            DepthMode::One => "depth-1",
+            DepthMode::Two => "depth-2",
+            DepthMode::Three => "depth-3",
+            DepthMode::Four => "depth-4",
+            DepthMode::All => "depth-all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Dir,
+    FilesGroup,
+    File,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub kind: RowKind,
+    pub node: u32,
+    pub depth: u16,
+}
+
+pub fn row_key(r: &Row) -> String {
+    match r.kind {
+        RowKind::Dir => format!("row-d-{}", r.node),
+        RowKind::FilesGroup => format!("row-g-{}", r.node),
+        RowKind::File => format!("row-f-{}", r.node),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MapLabel {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+    pub header: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMenu {
+    pub node: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropertiesInfo {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub allocated: u64,
+    pub files: u64,
+    pub folders: u64,
+    pub items: u64,
+    pub modified: String,
+    pub attr: String,
+}
+
+/// What a scan is reading: a folder, several folders combined under a synthetic root, an MFT
+/// dump/NTFS image file, or a Saffron CSV export.
+#[derive(Debug, Clone)]
+pub enum ScanSource {
+    Directory(PathBuf),
+    Multiple(Vec<PathBuf>),
+    MftFile(PathBuf),
+    CsvFile(PathBuf),
+}
+
+impl ScanSource {
+    pub fn label(&self) -> String {
+        match self {
+            ScanSource::Directory(p) => p.to_string_lossy().into_owned(),
+            ScanSource::Multiple(v) => format!("{} folders", v.len()),
+            ScanSource::MftFile(p) => format!("MFT file {}", p.display()),
+            ScanSource::CsvFile(p) => format!("CSV file {}", p.display()),
+        }
+    }
+
+    pub fn primary_path(&self) -> PathBuf {
+        match self {
+            ScanSource::Directory(p) | ScanSource::MftFile(p) | ScanSource::CsvFile(p) => p.clone(),
+            ScanSource::Multiple(v) => v.first().cloned().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteConfirm {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub permanent: bool,
+}
+
+/// Whether a node is hidden: Windows uses FILE_ATTRIBUTE_HIDDEN (0x2); Unix marks dot-names
+/// with the same bit (and they also count as hidden by name for synthetic trees).
+pub fn node_hidden(node: &saffron_engine::Node) -> bool {
+    if node.attributes & 0x2 != 0 {
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        node.name.starts_with('.')
+    }
+    #[cfg(windows)]
+    {
+        false
+    }
+}
+
+pub struct State {
+    // target + scan lifecycle
+    pub target: PathBuf,
+    pub tree: Option<Arc<Tree>>,
+    pub scanning: bool,
+    pub needs_scan: bool,
+    pub scan_method: String,
+    pub scan_elapsed_ms: f64,
+    pub scan_errors: u64,
+    pub scan_fallback: Option<String>,
+    pub scan_error: Option<String>,
+    pub progress: Option<Progress>,
+    pub progress_snapshot: ProgressSnapshot,
+    pub cancel: Option<CancelToken>,
+    pub scan_rx: Option<mpsc::Receiver<std::io::Result<Scan>>>,
+    pub pending_path: Option<String>,
+    pub waker: Option<Waker>,
+    pub headless_sync: bool,
+    /// Backend preference from `--method auto|mft|walk` (default Auto).
+    pub scan_method_pref: Method,
+    /// Current scan input (directory, multiple folders, MFT file/image, or CSV file).
+    pub source: ScanSource,
+    /// Non-directory selection staged on the start screen until Scan is clicked.
+    pub start_source: Option<ScanSource>,
+    /// Background CSV export completion channel.
+    pub export_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+
+    // Ready-to-Scan start screen
+    pub target_input: TextEdit,
+    pub drives: Vec<DriveEntry>,
+    pub drive_index: usize,
+    pub picker_open: bool,
+    pub drive_info: Option<DiskInfo>,
+    pub last_input_path: String,
+
+    // tree/table
+    pub expanded: HashSet<u32>,
+    pub files_open: HashSet<u32>,
+    pub selected: u32,
+    pub selected_group: bool,
+    pub cur_folder: u32,
+    pub cursor: Option<usize>,
+    pub rows: Vec<Row>,
+    pub sort_key: SortKey,
+    pub sort_desc: bool,
+
+    // treemap
+    pub map_w: f32,
+    pub map_h: f32,
+    pub map_layout_w: f32,
+    pub map_layout_h: f32,
+    pub map_dirty: bool,
+    pub map_layout_ms: f64,
+    pub map_raster_ms: f64,
+    pub tiles: Vec<Tile>,
+    pub tile_of_node: Vec<u32>,
+    pub labels: Vec<MapLabel>,
+    pub base: Option<Pixels>,
+    pub hover_tile: Option<usize>,
+    pub hover_pos: (f32, f32),
+    pub hover_demo: bool,
+    pub sel_tile: Option<usize>,
+    pub depth: DepthMode,
+    pub basis: Basis,
+
+    // layout
+    pub win_w: f32,
+    pub win_h: f32,
+    pub main_h: f32,
+    pub split_frac: f32,
+    pub split_start: f32,
+    pub dragging_split: bool,
+    pub types_w: f32,
+    pub types_drag_start_w: f32,
+    pub show_types: bool,
+
+    // context menu / properties / delete confirmation / status notice
+    pub context_menu: Option<ContextMenu>,
+    pub properties_node: Option<u32>,
+    pub confirm_delete: Option<DeleteConfirm>,
+    pub toast: Option<(String, f64)>,
+
+    // extensions
+    pub ext_cache: HashMap<u32, Vec<ExtensionStat>>,
+    pub extensions: Vec<ExtensionStat>,
+    pub ext_pending: Option<u32>,
+    pub ext_rx: Option<mpsc::Receiver<(u32, Vec<ExtensionStat>)>>,
+
+    // search
+    pub search: TextEdit,
+    pub last_query: String,
+    pub search_due: Option<f64>,
+    pub search_pending: bool,
+    pub search_open: bool,
+    pub search_results: Option<SearchResults>,
+    pub search_query: String,
+    pub search_rx: Option<mpsc::Receiver<(String, SearchResults)>>,
+    pub search_cancel: Option<CancelToken>,
+    pub now: f64,
+    pub generation: u64,
+}
+
+impl State {
+    pub fn new(target: PathBuf, headless_sync: bool) -> Self {
+        let target_text = target.to_string_lossy().into_owned();
+        let source = ScanSource::Directory(target.clone());
+        State {
+            source,
+            start_source: None,
+            export_rx: None,
+            target,
+            tree: None,
+            scanning: false,
+            needs_scan: !headless_sync,
+            scan_method: String::new(),
+            scan_elapsed_ms: 0.0,
+            scan_errors: 0,
+            scan_fallback: None,
+            scan_error: None,
+            progress: None,
+            progress_snapshot: ProgressSnapshot::default(),
+            cancel: None,
+            scan_rx: None,
+            pending_path: None,
+            waker: None,
+            headless_sync,
+            scan_method_pref: Method::Auto,
+            target_input: TextEdit::new(target_text),
+            drives: Vec::new(),
+            drive_index: 0,
+            picker_open: false,
+            drive_info: None,
+            last_input_path: String::new(),
+            expanded: HashSet::new(),
+            files_open: HashSet::new(),
+            selected: 0,
+            cur_folder: 0,
+            cursor: None,
+            rows: Vec::new(),
+            sort_key: SortKey::Size,
+            sort_desc: true,
+            map_w: WIN_W - TYPES_W - 1.0,
+            map_h: 440.0,
+            map_layout_w: 0.0,
+            map_layout_h: 0.0,
+            map_dirty: true,
+            map_layout_ms: 0.0,
+            map_raster_ms: 0.0,
+            tiles: Vec::new(),
+            tile_of_node: Vec::new(),
+            labels: Vec::new(),
+            base: None,
+            hover_tile: None,
+            hover_pos: (0.0, 0.0),
+            hover_demo: false,
+            sel_tile: None,
+            depth: DepthMode::All,
+            basis: Basis::Logical,
+            win_w: WIN_W,
+            win_h: WIN_H,
+            main_h: WIN_H - HEADER_H - CRUMBS_H - FOOTER_H - 3.0,
+            split_frac: 0.45,
+            split_start: 0.45,
+            dragging_split: false,
+            types_w: TYPES_W,
+            types_drag_start_w: TYPES_W,
+            show_types: true,
+            context_menu: None,
+            properties_node: None,
+            confirm_delete: None,
+            selected_group: false,
+            toast: None,
+            ext_cache: HashMap::new(),
+            extensions: Vec::new(),
+            ext_pending: None,
+            ext_rx: None,
+            search: TextEdit::new(""),
+            last_query: String::new(),
+            search_due: None,
+            search_pending: false,
+            search_open: false,
+            search_results: None,
+            search_query: String::new(),
+            search_rx: None,
+            search_cancel: None,
+            now: 0.0,
+            generation: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    /// Build an idle Ready-to-Scan state (no scan started; nothing is scanned until the user
+    /// chooses a drive/folder and clicks Scan).
+    pub fn new_idle(headless_sync: bool) -> Self {
+        let drives = drives::list_drives();
+        let idx = drives::default_drive(&drives);
+        let path = drives.get(idx).map(|d| d.path.clone()).unwrap_or_else(|| {
+            if cfg!(windows) {
+                "C:\\".to_string()
+            } else {
+                "/".to_string()
+            }
+        });
+        let mut s = State::new(PathBuf::from(&path), headless_sync);
+        s.drives = drives;
+        s.drive_index = idx;
+        s.target_input = TextEdit::new(&path);
+        s.last_input_path = path;
+        s.drive_info = s
+            .drives
+            .get(idx)
+            .map(|d| DiskInfo {
+                total: d.total,
+                free: d.free,
+            })
+            .or_else(|| drives::disk_info(&s.target_input.text));
+        s.needs_scan = false;
+        s
+    }
+
+    pub fn toggle_picker(&mut self) {
+        self.picker_open = !self.picker_open;
+    }
+
+    pub fn select_drive(&mut self, idx: usize) {
+        let Some(d) = self.drives.get(idx).cloned() else {
+            return;
+        };
+        self.drive_index = idx;
+        self.target_input.replace_text(&d.path);
+        self.last_input_path = d.path.clone();
+        self.start_source = None;
+        self.source = ScanSource::Directory(PathBuf::from(&d.path));
+        self.drive_info = Some(DiskInfo {
+            total: d.total,
+            free: d.free,
+        });
+        self.picker_open = false;
+        self.scan_error = None;
+    }
+
+    /// Native "Select Folder..." result: stage that folder as the path (Scan still needed).
+    pub fn choose_folder_path(&mut self, path: PathBuf) {
+        let text = path.to_string_lossy().into_owned();
+        self.target_input.replace_text(&text);
+        self.last_input_path = text.clone();
+        self.start_source = None;
+        self.source = ScanSource::Directory(path.clone());
+        self.picker_open = false;
+        self.scan_error = None;
+        self.drive_index = self.drives.len();
+        if let Some(i) = self
+            .drives
+            .iter()
+            .position(|d| d.path.eq_ignore_ascii_case(&self.target_input.text))
+        {
+            self.drive_index = i;
+        }
+        self.drive_info = drives::disk_info(&text);
+    }
+
+    /// Native "Select Multiple..." result: stage several folders for a combined scan.
+    pub fn choose_folders_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let text = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("; ");
+        self.target_input.replace_text(&text);
+        self.last_input_path = text;
+        self.start_source = Some(ScanSource::Multiple(paths));
+        self.picker_open = false;
+        self.scan_error = None;
+        self.drive_info = None;
+    }
+
+    /// Native "MFT file" result: stage an MFT dump or NTFS image for scanning.
+    pub fn choose_mft_path(&mut self, path: PathBuf) {
+        let text = path.to_string_lossy().into_owned();
+        self.target_input.replace_text(&text);
+        self.last_input_path = text;
+        self.start_source = Some(ScanSource::MftFile(path));
+        self.picker_open = false;
+        self.scan_error = None;
+        self.drive_info = None;
+    }
+
+    /// Native "CSV file" result: stage a Saffron CSV export for loading.
+    pub fn choose_csv_path(&mut self, path: PathBuf) {
+        let text = path.to_string_lossy().into_owned();
+        self.target_input.replace_text(&text);
+        self.last_input_path = text;
+        self.start_source = Some(ScanSource::CsvFile(path));
+        self.picker_open = false;
+        self.scan_error = None;
+        self.drive_info = None;
+    }
+
+    /// Validate the staged start-screen source (native picker source or the path field) and
+    /// start scanning. Never scans automatically.
+    pub fn scan_from_start(&mut self) {
+        self.picker_open = false;
+        if let Some(src) = self.start_source.take() {
+            let err = match &src {
+                ScanSource::Multiple(dirs) if dirs.is_empty() => {
+                    Some("Choose at least one folder".to_string())
+                }
+                ScanSource::Multiple(dirs) => dirs
+                    .iter()
+                    .find(|p| !p.is_dir())
+                    .map(|p| format!("Not a folder: {}", p.display())),
+                ScanSource::MftFile(p) => {
+                    (!p.is_file()).then(|| format!("MFT file not found: {}", p.display()))
+                }
+                ScanSource::CsvFile(p) => {
+                    (!p.is_file()).then(|| format!("CSV file not found: {}", p.display()))
+                }
+                ScanSource::Directory(p) => {
+                    (!p.is_dir()).then(|| format!("Not a folder: {}", p.display()))
+                }
+            };
+            if let Some(err) = err {
+                self.scan_error = Some(err);
+                self.start_source = Some(src);
+                return;
+            }
+            self.target = src.primary_path();
+            self.source = src;
+            self.pending_path = None;
+            self.scan_error = None;
+            self.last_input_path = self.target_input.text.clone();
+            if self.headless_sync {
+                self.sync_scan();
+            } else {
+                self.start_scan();
+            }
+            return;
+        }
+        let raw = self
+            .target_input
+            .text
+            .trim()
+            .trim_matches('"')
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.scan_error = Some("Choose a drive or folder first".into());
+            return;
+        }
+        let path = PathBuf::from(&raw);
+        match std::fs::metadata(&path) {
+            Err(e) => {
+                self.scan_error = Some(format!("Cannot open {raw}: {e}"));
+                return;
+            }
+            Ok(m) if !m.is_dir() => {
+                self.scan_error = Some(format!("Not a folder: {raw}"));
+                return;
+            }
+            Ok(_) => {}
+        }
+        self.target = path.clone();
+        self.source = ScanSource::Directory(path);
+        self.pending_path = None;
+        self.scan_error = None;
+        self.last_input_path = raw;
+        if self.headless_sync {
+            self.sync_scan();
+        } else {
+            self.start_scan();
+        }
+    }
+
+    /// Leave the results view and return to the Ready-to-Scan screen with the current target
+    /// preselected (no scan starts until the user clicks Scan).
+    pub fn return_to_start(&mut self) {
+        if self.scanning {
+            self.cancel_scan();
+        }
+        self.scanning = false;
+        self.needs_scan = false;
+        self.cancel = None;
+        self.scan_rx = None;
+        self.export_rx = None;
+        self.start_source = None;
+        self.progress = None;
+        self.tree = None;
+        self.base = None;
+        self.tiles.clear();
+        self.tile_of_node.clear();
+        self.labels.clear();
+        self.rows.clear();
+        self.expanded.clear();
+        self.files_open.clear();
+        self.ext_cache.clear();
+        self.extensions.clear();
+        self.ext_pending = None;
+        self.ext_rx = None;
+        self.hover_tile = None;
+        self.sel_tile = None;
+        self.selected = 0;
+        self.cur_folder = 0;
+        self.cursor = None;
+        self.close_search();
+        self.picker_open = false;
+        self.scan_error = None;
+        self.context_menu = None;
+        self.properties_node = None;
+        self.confirm_delete = None;
+        self.selected_group = false;
+        self.drives = drives::list_drives();
+        let path = match &self.source {
+            ScanSource::Directory(p) => p.to_string_lossy().into_owned(),
+            _ => {
+                let idx = drives::default_drive(&self.drives);
+                self.drives
+                    .get(idx)
+                    .map(|d| d.path.clone())
+                    .unwrap_or_else(|| {
+                        if cfg!(windows) {
+                            "C:\\".to_string()
+                        } else {
+                            "/".to_string()
+                        }
+                    })
+            }
+        };
+        self.source = ScanSource::Directory(PathBuf::from(&path));
+        self.target = PathBuf::from(&path);
+        self.target_input = TextEdit::new(&path);
+        self.last_input_path = path.clone();
+        if let Some(i) = self
+            .drives
+            .iter()
+            .position(|d| d.path.eq_ignore_ascii_case(&path))
+        {
+            self.drive_index = i;
+            self.drive_info = Some(DiskInfo {
+                total: self.drives[i].total,
+                free: self.drives[i].free,
+            });
+        } else {
+            self.drive_info = drives::disk_info(&path);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_tree(target: PathBuf, tree: Tree, headless_sync: bool) -> Self {
+        let mut s = State::new(target, headless_sync);
+        let scan = Scan {
+            tree,
+            method: MethodUsed::Walk,
+            elapsed: Duration::ZERO,
+            errors: 0,
+            cancelled: false,
+            fallback_reason: None,
+            mft: None,
+        };
+        s.apply_scan(scan);
+        s
+    }
+
+    // ── scan lifecycle ───────────────────────────────────────────────────────────────────
+
+    /// Run a scan synchronously (headless snapshots/tests). Records the error on failure.
+    pub fn sync_scan(&mut self) {
+        let opts = ScanOptions {
+            method: self.scan_method_pref,
+            hard_links: HardLinks::CountOnce,
+            walk: WalkOptions::default(),
+            cancel: CancelToken::new(),
+            progress: Some(Progress::new()),
+        };
+        match run_scan_source(&self.source, &opts) {
+            Ok(scan) => self.apply_scan(scan),
+            Err(e) => {
+                self.scanning = false;
+                self.scan_error = Some(e.to_string());
+                self.tree = None;
+            }
+        }
+    }
+
+    /// Start a scan on a background thread. Requires [`State::waker`] set from `AppSpec::setup`.
+    pub fn start_scan(&mut self) {
+        if self.scanning {
+            if let Some(c) = &self.cancel {
+                c.cancel();
+            }
+        }
+        let progress = Progress::new();
+        let cancel = CancelToken::new();
+        let opts = ScanOptions {
+            method: self.scan_method_pref,
+            hard_links: HardLinks::CountOnce,
+            walk: WalkOptions::default(),
+            cancel: cancel.clone(),
+            progress: Some(progress.clone()),
+        };
+        let source = self.source.clone();
+        let waker = self.waker.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = run_scan_source(&source, &opts);
+            let _ = tx.send(res);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+        self.scanning = true;
+        self.scan_error = None;
+        self.progress_snapshot = progress.snapshot();
+        self.progress = Some(progress);
+        self.cancel = Some(cancel);
+        self.scan_rx = Some(rx);
+    }
+
+    /// Rescan the same target, returning to the current folder path when possible.
+    pub fn rescan(&mut self) {
+        self.context_menu = None;
+        self.properties_node = None;
+        self.confirm_delete = None;
+        self.pending_path = self.tree.as_ref().map(|t| t.path(self.cur_folder));
+        if self.headless_sync {
+            self.sync_scan();
+        } else if self.waker.is_some() {
+            self.start_scan();
+        }
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(c) = &self.cancel {
+            c.cancel();
+        }
+    }
+
+    pub fn apply_scan(&mut self, scan: Scan) {
+        if scan.cancelled {
+            // A cancelled scan never replaces visible results; an initial cancelled scan leaves
+            // the empty state with a "Scan cancelled" message and a Rescan button.
+            self.scanning = false;
+            self.cancel = None;
+            self.scan_rx = None;
+            if self.tree.is_none() {
+                self.scan_error = Some("Scan cancelled".into());
+            }
+            return;
+        }
+        let pending = self.pending_path.take();
+        let root = scan.tree.root;
+        self.scan_method = scan.method.as_str().to_string();
+        self.scan_elapsed_ms = scan.elapsed.as_secs_f64() * 1000.0;
+        self.scan_errors = scan.errors;
+        self.scan_fallback = scan.fallback_reason;
+        self.scan_error = None;
+        self.scanning = false;
+        self.needs_scan = false;
+        self.cancel = None;
+        self.scan_rx = None;
+        self.start_source = None;
+        self.context_menu = None;
+        self.properties_node = None;
+        self.confirm_delete = None;
+        self.selected_group = false;
+        self.generation = self.generation.wrapping_add(1);
+        let tree = Arc::new(scan.tree);
+        self.tree = Some(tree.clone());
+
+        self.ext_cache.clear();
+        self.ext_rx = None;
+        self.ext_pending = None;
+        self.extensions.clear();
+        self.expanded.clear();
+        self.files_open.clear();
+        self.expanded.insert(root);
+        self.selected = root;
+        self.cur_folder = root;
+        self.cursor = None;
+        self.hover_tile = None;
+        self.hover_demo = false;
+        self.sel_tile = None;
+        self.search_open = false;
+        self.search_results = None;
+        self.search_pending = false;
+        self.search_due = None;
+        self.search_query.clear();
+        self.search_rx = None;
+        if let Some(c) = &self.search_cancel {
+            c.cancel();
+        }
+        self.last_query = self.search.text.trim().to_string();
+        self.rebuild_rows();
+        if let Some(path) = pending
+            && let Some(id) = tree.find(&path)
+        {
+            self.reveal_node_sync(id);
+        }
+        self.schedule_extensions(self.cur_folder);
+        self.map_dirty = true;
+        self.rebuild_map_if_ready();
+    }
+
+    /// Poll background scan/extension/search work and timers. Returns true when another frame
+    /// should run (changed visible state or active work).
+    pub fn tick(&mut self, now: f64) -> bool {
+        self.now = now;
+        let mut changed = false;
+        let mut want_frame = false;
+
+        if let Some((_, until)) = &self.toast
+            && now > *until
+        {
+            self.toast = None;
+            changed = true;
+        }
+
+        if self.scanning {
+            want_frame = true;
+            if let Some(p) = &self.progress {
+                let snap = p.snapshot();
+                if snap.files != self.progress_snapshot.files
+                    || snap.dirs != self.progress_snapshot.dirs
+                    || snap.bytes != self.progress_snapshot.bytes
+                    || snap.errors != self.progress_snapshot.errors
+                    || snap.done != self.progress_snapshot.done
+                {
+                    changed = true;
+                }
+                self.progress_snapshot = snap;
+            }
+            if let Some(rx) = self.scan_rx.take() {
+                match rx.try_recv() {
+                    Ok(Ok(scan)) => {
+                        self.apply_scan(scan);
+                        changed = true;
+                    }
+                    Ok(Err(e)) => {
+                        self.scanning = false;
+                        self.scan_error = Some(e.to_string());
+                        self.cancel = None;
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => {
+                        self.scan_rx = Some(rx);
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        self.scanning = false;
+                        if self.scan_error.is_none() {
+                            self.scan_error = Some("scan worker stopped".into());
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if self.scanning {
+                want_frame = true;
+            }
+        }
+
+        // Start screen: keep the capacity panel in sync with the editable path field.
+        if self.tree.is_none() && !self.scanning {
+            let raw = self
+                .target_input
+                .text
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            if raw != self.last_input_path {
+                self.last_input_path = raw.clone();
+                self.start_source = None;
+                self.source = ScanSource::Directory(PathBuf::from(&raw));
+                self.drive_info = drives::disk_info(&raw);
+                self.scan_error = None;
+                changed = true;
+            }
+        }
+
+        // Background CSV export result.
+        if let Some(rx) = self.export_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.toast = Some((format!("Exported CSV: {}", path.display()), now + 3.5));
+                    changed = true;
+                }
+                Ok(Err(e)) => {
+                    self.toast = Some((format!("CSV export failed: {e}"), now + 4.5));
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.export_rx = Some(rx);
+                    want_frame = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    changed = true;
+                }
+            }
+        }
+
+        // Extension aggregation results.
+        if let Some(rx) = self.ext_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok((id, exts)) => {
+                        self.ext_cache.insert(id, exts.clone());
+                        if self.cur_folder == id {
+                            self.extensions = exts;
+                        }
+                        if self.ext_pending == Some(id) {
+                            self.ext_pending = None;
+                        }
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        self.ext_pending = None;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.ext_rx = Some(rx);
+            }
+        }
+
+        // Search debounce + results.
+        let q = self.search.text.trim().to_string();
+        if q != self.last_query {
+            self.last_query = q.clone();
+            self.search_results = None;
+            if q.chars().count() < SEARCH_MIN_LEN {
+                self.search_open = false;
+                self.search_pending = false;
+                self.search_due = None;
+                if let Some(c) = &self.search_cancel {
+                    c.cancel();
+                }
+            } else {
+                self.search_open = true;
+                self.search_pending = true;
+                self.search_due = Some(now + SEARCH_DEBOUNCE);
+            }
+            changed = true;
+        }
+        if let Some(due) = self.search_due {
+            if now >= due {
+                self.search_due = None;
+                let q = self.search.text.trim().to_string();
+                if q.chars().count() >= SEARCH_MIN_LEN {
+                    self.start_search_now(q);
+                    changed = true;
+                }
+            } else {
+                want_frame = true;
+            }
+        }
+        if let Some(rx) = self.search_rx.take() {
+            match rx.try_recv() {
+                Ok((rq, res)) => {
+                    if rq == self.search.text.trim() {
+                        self.search_results = Some(res);
+                        self.search_query = rq;
+                        self.search_pending = false;
+                        self.search_open = true;
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.search_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.search_pending = false;
+                }
+            }
+        }
+
+        // Treemap rebuild (size changes are also handled directly in on_layout).
+        if self.map_dirty
+            && !self.dragging_split
+            && self.tree.is_some()
+            && self.map_w > 4.0
+            && self.map_h > 4.0
+        {
+            self.rebuild_map();
+            changed = true;
+        }
+        changed || want_frame
+    }
+
+    pub fn search_submit(&mut self) {
+        self.last_query = self.search.text.trim().to_string();
+        self.search_due = None;
+        let q = self.last_query.clone();
+        if q.chars().count() >= SEARCH_MIN_LEN {
+            self.start_search_now(q);
+            self.search_open = true;
+        }
+    }
+
+    fn start_search_now(&mut self, q: String) {
+        if let Some(c) = &self.search_cancel {
+            c.cancel();
+        }
+        let cancel = CancelToken::new();
+        self.search_cancel = Some(cancel.clone());
+        self.search_pending = true;
+        self.search_query = q.clone();
+        self.search_open = true;
+        let Some(tree) = self.tree.clone() else {
+            self.search_pending = false;
+            return;
+        };
+        let opts = SearchOptions {
+            limit: SEARCH_LIMIT,
+            match_cap: 20_000,
+            cancel: Some(cancel),
+        };
+        if self.headless_sync {
+            let res = tree.search(tree.root, &q, &opts);
+            self.search_results = Some(res);
+            self.search_pending = false;
+            self.search_query = q;
+            return;
+        }
+        let waker = self.waker.clone();
+        let (tx, rx) = mpsc::channel();
+        self.search_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = tree.search(tree.root, &q, &opts);
+            let _ = tx.send((q, res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Run a search synchronously and open the results popup (used by scenes).
+    pub fn search_sync(&mut self, q: &str) {
+        self.search.replace_text(q);
+        self.last_query = q.to_string();
+        self.search_due = None;
+        if let Some(c) = &self.search_cancel {
+            c.cancel();
+        }
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let res = tree.search(
+            tree.root,
+            q,
+            &SearchOptions {
+                limit: SEARCH_LIMIT,
+                match_cap: 20_000,
+                cancel: None,
+            },
+        );
+        self.search_results = Some(res);
+        self.search_query = q.to_string();
+        self.search_pending = false;
+        self.search_open = !q.is_empty();
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_pending = false;
+        if let Some(c) = &self.search_cancel {
+            c.cancel();
+        }
+    }
+
+    // ── tree rows ───────────────────────────────────────────────────────────────────────
+
+    pub fn rebuild_rows(&mut self) {
+        let Some(tree) = self.tree.clone() else {
+            self.rows.clear();
+            self.cursor = None;
+            return;
+        };
+        let mut rows = Vec::new();
+        self.walk_rows(&tree, tree.root, 0, &mut rows);
+        self.rows = rows;
+        self.sync_cursor();
+    }
+
+    fn walk_rows(&self, tree: &Tree, id: u32, depth: u16, out: &mut Vec<Row>) {
+        out.push(Row {
+            kind: RowKind::Dir,
+            node: id,
+            depth,
+        });
+        if !self.expanded.contains(&id) {
+            return;
+        }
+        // Loose files group comes first, before child folders; shown for every
+        // expanded folder that directly contains files.
+        let mut direct_files = 0usize;
+        for c in tree.children(id) {
+            if !tree.node(c).is_dir {
+                direct_files += 1;
+            }
+        }
+        if direct_files > 0 {
+            out.push(Row {
+                kind: RowKind::FilesGroup,
+                node: id,
+                depth: depth + 1,
+            });
+            if self.files_open.contains(&id) {
+                for f in
+                    tree.children_sorted_by(id, self.sort_key, self.sort_desc, NodeFilter::Files)
+                {
+                    out.push(Row {
+                        kind: RowKind::File,
+                        node: f,
+                        depth: depth + 2,
+                    });
+                }
+            }
+        }
+        for d in tree.children_sorted_by(id, self.sort_key, self.sort_desc, NodeFilter::Dirs) {
+            self.walk_rows(tree, d, depth + 1, out);
+        }
+    }
+
+    fn sync_cursor(&mut self) {
+        self.cursor = self.rows.iter().position(|r| match r.kind {
+            RowKind::Dir => !self.selected_group && r.node == self.selected,
+            RowKind::File => r.node == self.selected,
+            RowKind::FilesGroup => self.selected_group && r.node == self.selected,
+        });
+    }
+
+    /// Whether row `r` is the currently highlighted entry (folders, loose-files groups and
+    /// files all have their own highlight).
+    pub fn is_row_selected(&self, r: &Row) -> bool {
+        match r.kind {
+            RowKind::Dir => !self.selected_group && self.selected == r.node,
+            RowKind::File => self.selected == r.node,
+            RowKind::FilesGroup => self.selected_group && self.selected == r.node,
+        }
+    }
+
+    /// Highlight a tree entry without expanding/opening it (Explorer-like single click).
+    fn select_entry(&mut self, id: u32, group: bool) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let node = tree.node(id);
+        self.selected = id;
+        self.selected_group = group;
+        if node.is_dir {
+            self.cur_folder = id;
+        } else if node.parent != NONE {
+            self.cur_folder = node.parent;
+        }
+        self.rebuild_rows();
+        self.sel_tile = self.tile_for_node(id);
+        let folder = self.cur_folder;
+        self.schedule_extensions(folder);
+    }
+
+    /// Single click / keyboard highlight on a folder row: highlight only, no expansion.
+    pub fn select_node(&mut self, id: u32, tx: &mut rune::Tx) {
+        self.select_entry(id, false);
+        if let Some(key) = self.selected_row_key() {
+            tx.scroll_into_view(key);
+        }
+    }
+
+    /// Single click on an inline file row: highlight only, no opening.
+    pub fn select_file(&mut self, id: u32, tx: &mut rune::Tx) {
+        self.select_entry(id, false);
+        if let Some(key) = self.selected_row_key() {
+            tx.scroll_into_view(key);
+        }
+    }
+
+    /// Single click on a loose-files group row: highlight only, no expansion.
+    pub fn select_group(&mut self, id: u32, tx: &mut rune::Tx) {
+        self.select_entry(id, true);
+        if let Some(key) = self.selected_row_key() {
+            tx.scroll_into_view(key);
+        }
+    }
+
+    /// Expand/reveal a node (from treemap, search hit, crumb or rescan), scroll to it.
+    pub fn reveal_node(&mut self, id: u32, tx: &mut rune::Tx) {
+        self.reveal_node_inner(id);
+        if let Some(key) = self.selected_row_key() {
+            tx.scroll_into_view(key);
+        }
+    }
+
+    pub fn reveal_node_sync(&mut self, id: u32) {
+        self.reveal_node_inner(id);
+    }
+
+    fn reveal_node_inner(&mut self, id: u32) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let node = tree.node(id);
+        if id != tree.root {
+            for a in tree.ancestors(id) {
+                if tree.node(a).is_dir {
+                    self.expanded.insert(a);
+                }
+            }
+            if !node.is_dir {
+                let parent = node.parent;
+                if parent != NONE {
+                    self.expanded.insert(parent);
+                    self.files_open.insert(parent);
+                }
+            }
+        }
+        if node.is_dir {
+            self.expanded.insert(id);
+            self.cur_folder = id;
+        } else if node.parent != NONE {
+            self.cur_folder = node.parent;
+        }
+        self.selected = id;
+        self.selected_group = false;
+        self.rebuild_rows();
+        self.sel_tile = self.tile_for_node(id);
+        let folder = self.cur_folder;
+        self.schedule_extensions(folder);
+    }
+
+    pub fn toggle_dir(&mut self, id: u32) {
+        if let Some(tree) = &self.tree
+            && !tree.node(id).is_dir
+        {
+            return;
+        }
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+        self.rebuild_rows();
+    }
+
+    pub fn toggle_files(&mut self, id: u32) {
+        if !self.files_open.remove(&id) {
+            self.files_open.insert(id);
+        }
+        self.rebuild_rows();
+    }
+
+    pub fn set_sort(&mut self, key: SortKey) {
+        if self.sort_key == key {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_key = key;
+            self.sort_desc = key != SortKey::Name;
+        }
+        self.rebuild_rows();
+    }
+
+    pub fn selected_row_key(&self) -> Option<String> {
+        self.rows
+            .iter()
+            .find(|r| self.is_row_selected(r))
+            .map(row_key)
+    }
+
+    pub fn cursor_row(&self) -> Option<Row> {
+        self.cursor.and_then(|i| self.rows.get(i).copied())
+    }
+
+    fn apply_row_selection(&mut self, r: Row) {
+        self.selected = r.node;
+        self.selected_group = r.kind == RowKind::FilesGroup;
+        self.sel_tile = self.tile_for_node(r.node);
+        let folder = self.cur_folder;
+        match r.kind {
+            RowKind::Dir => {
+                self.cur_folder = r.node;
+            }
+            RowKind::File | RowKind::FilesGroup => {
+                if let Some(tree) = &self.tree {
+                    let parent = tree.node(r.node).parent;
+                    if r.kind == RowKind::File && parent != NONE {
+                        self.cur_folder = parent;
+                    } else if r.kind == RowKind::FilesGroup {
+                        self.cur_folder = r.node;
+                    }
+                }
+            }
+        }
+        if self.cur_folder != folder {
+            let folder = self.cur_folder;
+            self.schedule_extensions(folder);
+        }
+    }
+
+    /// Move the keyboard cursor to the next/previous row (folders, groups and files).
+    pub fn move_cursor(&mut self, delta: i32, tx: &mut rune::Tx) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let mut i = self
+            .cursor
+            .or_else(|| self.rows.iter().position(|r| self.is_row_selected(r)))
+            .unwrap_or(0) as i32;
+        let max = self.rows.len() as i32 - 1;
+        loop {
+            let next = i + delta;
+            if next < 0 || next > max {
+                return false;
+            }
+            i = next;
+            break;
+        }
+        let r = self.rows[i as usize];
+        self.cursor = Some(i as usize);
+        self.apply_row_selection(r);
+        tx.scroll_into_view(row_key(&r));
+        true
+    }
+
+    pub fn go_up(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(tree) = self.tree.clone() else {
+            return false;
+        };
+        let node = tree.node(self.cur_folder);
+        if node.parent == NONE || self.cur_folder == tree.root {
+            return false;
+        }
+        let parent = node.parent;
+        self.reveal_node(parent, tx);
+        true
+    }
+
+    /// Left arrow: tree navigation like Explorer. Collapse the highlighted folder/files group
+    /// first; if already collapsed (or a file is highlighted), highlight its parent folder
+    /// row; another Left collapses that folder, and so on.
+    pub fn navigate_left(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.selected_group {
+            if self.files_open.remove(&self.selected) {
+                self.rebuild_rows();
+                if let Some(key) = self.selected_row_key() {
+                    tx.scroll_into_view(key);
+                }
+                return true;
+            }
+            // The loose-files group is collapsed: highlight the folder row itself.
+            self.selected_group = false;
+            self.rebuild_rows();
+            if let Some(key) = self.selected_row_key() {
+                tx.scroll_into_view(key);
+            }
+            return true;
+        }
+        let Some(tree) = self.tree.clone() else {
+            return false;
+        };
+        let sel = self.selected;
+        let node = tree.node(sel);
+        if node.is_dir {
+            // Expanded highlighted folder: collapse it and stay on it.
+            if self.expanded.remove(&sel) {
+                self.rebuild_rows();
+                if let Some(key) = self.selected_row_key() {
+                    tx.scroll_into_view(key);
+                }
+                return true;
+            }
+            // Collapsed highlighted folder: highlight its parent folder row (if any).
+            if node.parent == NONE {
+                return false;
+            }
+            let parent = node.parent;
+            self.selected = parent;
+            self.selected_group = false;
+            self.cur_folder = parent;
+            self.rebuild_rows();
+            self.sel_tile = self.tile_for_node(parent);
+            let folder = self.cur_folder;
+            self.schedule_extensions(folder);
+            if let Some(key) = self.selected_row_key() {
+                tx.scroll_into_view(key);
+            }
+            return true;
+        }
+        // Highlighted inline file: highlight its parent folder row.
+        let parent = node.parent;
+        if parent == NONE {
+            return false;
+        }
+        self.selected = parent;
+        self.selected_group = false;
+        self.cur_folder = parent;
+        self.rebuild_rows();
+        self.sel_tile = self.tile_for_node(parent);
+        let folder = self.cur_folder;
+        self.schedule_extensions(folder);
+        if let Some(key) = self.selected_row_key() {
+            tx.scroll_into_view(key);
+        }
+        true
+    }
+
+    /// Right arrow: expand the highlighted folder (or loose-files group); if already open, move
+    /// into its first child. Mirrors Left/Backspace leaving the folder.
+    pub fn expand_selected(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(r) = self.cursor_row() else {
+            return false;
+        };
+        let idx = self.cursor.unwrap_or(0);
+        match r.kind {
+            RowKind::Dir => {
+                if !self.expanded.contains(&r.node) {
+                    self.expanded.insert(r.node);
+                    self.rebuild_rows();
+                    true
+                } else if let Some(next) = self
+                    .rows
+                    .iter()
+                    .skip(idx + 1)
+                    .find(|x| x.depth > r.depth)
+                    .copied()
+                {
+                    let ni = self
+                        .rows
+                        .iter()
+                        .position(|x| row_key(x) == row_key(&next))
+                        .unwrap_or(idx + 1);
+                    self.cursor = Some(ni);
+                    self.apply_row_selection(next);
+                    tx.scroll_into_view(row_key(&next));
+                    true
+                } else {
+                    false
+                }
+            }
+            RowKind::FilesGroup => {
+                if !self.files_open.contains(&r.node) {
+                    self.files_open.insert(r.node);
+                    self.rebuild_rows();
+                    true
+                } else if let Some(next) = self
+                    .rows
+                    .get(idx + 1)
+                    .copied()
+                    .filter(|x| x.kind == RowKind::File)
+                {
+                    self.cursor = Some(idx + 1);
+                    self.apply_row_selection(next);
+                    tx.scroll_into_view(row_key(&next));
+                    true
+                } else {
+                    false
+                }
+            }
+            RowKind::File => false,
+        }
+    }
+
+    pub fn activate_cursor(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(r) = self.cursor_row() else {
+            return false;
+        };
+        match r.kind {
+            RowKind::Dir => {
+                self.select_entry(r.node, false);
+                if !self.expanded.contains(&r.node) {
+                    self.expanded.insert(r.node);
+                    self.rebuild_rows();
+                }
+                if let Some(key) = self.selected_row_key() {
+                    tx.scroll_into_view(key);
+                }
+                true
+            }
+            RowKind::File => {
+                self.select_entry(r.node, false);
+                true
+            }
+            RowKind::FilesGroup => {
+                self.select_entry(r.node, true);
+                self.toggle_files(r.node);
+                true
+            }
+        }
+    }
+
+    // ── context menu, properties and clipboard ───────────────────────────────────────────
+
+    pub fn open_context_menu(&mut self, node: u32, x: f32, y: f32) {
+        self.context_menu = Some(ContextMenu { node, x, y });
+        self.picker_open = false;
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu = None;
+    }
+
+    pub fn close_properties(&mut self) {
+        self.properties_node = None;
+    }
+
+    pub fn context_target_path(&self, node: u32) -> Option<String> {
+        self.tree.as_ref().map(|t| t.path(node))
+    }
+
+    pub fn context_open(&mut self, node: u32) {
+        self.context_menu = None;
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let path = tree.path(node);
+        if tree.node(node).is_dir {
+            crate::actions::open_folder_in_file_manager(&path);
+        } else {
+            crate::actions::open_with_default(&path);
+        }
+    }
+
+    pub fn context_reveal(&mut self, node: u32) {
+        self.context_menu = None;
+        if let Some(path) = self.context_target_path(node) {
+            crate::actions::reveal_in_file_manager(&path);
+        }
+    }
+
+    pub fn context_copy_path(&mut self, node: u32, tx: &mut rune::Tx) {
+        self.context_menu = None;
+        if let Some(path) = self.context_target_path(node) {
+            tx.copy(path);
+            self.toast = Some(("Path copied to clipboard".into(), self.now + 2.5));
+        }
+    }
+
+    pub fn context_copy_name(&mut self, node: u32, tx: &mut rune::Tx) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let name = tree.node(node).name.to_string();
+            tx.copy(name);
+            self.toast = Some(("Name copied to clipboard".into(), self.now + 2.5));
+        }
+    }
+
+    pub fn context_properties(&mut self, node: u32) {
+        self.context_menu = None;
+        self.properties_node = Some(node);
+    }
+
+    pub fn properties_info(&self, node_id: u32) -> Option<PropertiesInfo> {
+        let tree = self.tree.as_ref()?;
+        let n = tree.node(node_id);
+        Some(PropertiesInfo {
+            name: n.name.to_string(),
+            path: tree.path(node_id),
+            is_dir: n.is_dir,
+            size: n.size,
+            allocated: n.allocated,
+            files: n.files,
+            folders: n.dirs,
+            items: n.files + n.dirs + u64::from(n.is_dir),
+            modified: fmt_time(n.modified_unix()),
+            attr: {
+                let mut a = String::new();
+                if n.is_dir {
+                    a.push('D');
+                } else {
+                    a.push('A');
+                }
+                if node_hidden(n) {
+                    a.push('H');
+                }
+                a
+            },
+        })
+    }
+
+    // ── delete confirmation (Delete / Shift+Delete) ─────────────────────────────────────
+
+    /// Ask for confirmation before deleting the highlighted folder/file. Delete moves to the
+    /// recycle bin/trash; Shift+Delete deletes permanently. The dialog cites the full path.
+    pub fn request_delete(&mut self, permanent: bool) -> bool {
+        if self.selected_group {
+            return false;
+        }
+        let Some(tree) = self.tree.clone() else {
+            return false;
+        };
+        let node = self.selected;
+        if node == tree.root {
+            self.toast = Some(("Cannot delete the scan root".into(), self.now + 2.5));
+            return false;
+        }
+        let n = tree.node(node);
+        let path = tree.path(node);
+        if path.is_empty() {
+            return false;
+        }
+        self.context_menu = None;
+        self.properties_node = None;
+        self.confirm_delete = Some(DeleteConfirm {
+            name: n.name.to_string(),
+            path,
+            is_dir: n.is_dir,
+            permanent,
+        });
+        true
+    }
+
+    pub fn close_delete_confirm(&mut self) {
+        self.confirm_delete = None;
+    }
+
+    pub fn confirm_delete(&mut self) {
+        let Some(c) = self.confirm_delete.take() else {
+            return;
+        };
+        let res = if c.permanent {
+            crate::remove::delete_permanently(&c.path)
+        } else {
+            crate::remove::move_to_trash(&c.path)
+        };
+        match res {
+            Ok(()) => {
+                let msg = if c.permanent {
+                    format!("Deleted: {}", c.path)
+                } else {
+                    format!("Moved to {}: {}", trash_label(), c.path)
+                };
+                self.toast = Some((msg, self.now + 3.5));
+                self.rescan();
+            }
+            Err(e) => {
+                self.toast = Some((format!("Delete failed: {e}"), self.now + 4.5));
+            }
+        }
+    }
+
+    // ── treemap ─────────────────────────────────────────────────────────────────────────
+
+    pub fn set_basis(&mut self, basis: Basis) {
+        if self.basis != basis {
+            self.basis = basis;
+            self.map_dirty = true;
+            self.rebuild_map_if_ready();
+        }
+    }
+
+    pub fn set_depth(&mut self, depth: DepthMode) {
+        if self.depth != depth {
+            self.depth = depth;
+            self.map_dirty = true;
+            self.rebuild_map_if_ready();
+        }
+    }
+
+    pub fn toggle_types(&mut self) {
+        self.show_types = !self.show_types;
+    }
+
+    pub fn map_layout_matches(&self) -> bool {
+        (self.map_w - self.map_layout_w).abs() <= 0.5
+            && (self.map_h - self.map_layout_h).abs() <= 0.5
+    }
+
+    pub fn resize_map(&mut self, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if (self.map_w - w).abs() > 0.5 || (self.map_h - h).abs() > 0.5 {
+            self.map_w = w;
+            self.map_h = h;
+            self.map_dirty = true;
+            if !self.dragging_split {
+                self.rebuild_map_if_ready();
+            }
+        }
+    }
+
+    pub fn finish_split_drag(&mut self) {
+        self.dragging_split = false;
+        if self.map_dirty {
+            self.rebuild_map_if_ready();
+        }
+    }
+
+    pub fn rebuild_map_if_ready(&mut self) {
+        if self.tree.is_some() && self.map_w > 4.0 && self.map_h > 4.0 && self.map_dirty {
+            self.rebuild_map();
+        }
+    }
+
+    fn rebuild_map(&mut self) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let opts = LayoutOptions {
+            allocated: self.basis == Basis::Allocated,
+            max_depth: self.depth.max_depth(),
+            min_size: 0.6,
+            padding: 1.5,
+            cap: 200_000,
+        };
+        let t0 = Instant::now();
+        let tiles = treemap::layout(
+            &tree,
+            tree.root,
+            self.map_w as f64,
+            self.map_h as f64,
+            &opts,
+        );
+        let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let raster = treemap::rasterize(
+            &tree,
+            &tiles,
+            self.map_w as f64,
+            self.map_h as f64,
+            RASTER_SCALE,
+        );
+        let raster_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let pixels = Pixels::new();
+        pixels.set(raster.width_px, raster.height_px, raster.rgba);
+
+        let mut tile_of_node = vec![NONE; tree.nodes.len()];
+        for (i, t) in tiles.iter().enumerate() {
+            tile_of_node[t.node as usize] = i as u32;
+        }
+        let labels = build_labels(&tree, &tiles);
+        self.tiles = tiles;
+        self.tile_of_node = tile_of_node;
+        self.labels = labels;
+        self.base = Some(pixels);
+        self.map_layout_w = self.map_w;
+        self.map_layout_h = self.map_h;
+        self.map_layout_ms = layout_ms;
+        self.map_raster_ms = raster_ms;
+        self.map_dirty = false;
+        self.hover_tile = None;
+        self.sel_tile = self.tile_for_node(self.selected);
+        if self.hover_demo {
+            self.apply_demo_hover();
+        }
+    }
+
+    /// Pick the largest file tile as hovered (used by the headless `hover` scene).
+    pub fn set_demo_hover(&mut self) {
+        self.hover_demo = true;
+        self.apply_demo_hover();
+    }
+
+    fn apply_demo_hover(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let best = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !tree.node(t.node).is_dir)
+            .max_by(|a, b| (a.1.rect.w * a.1.rect.h).total_cmp(&(b.1.rect.w * b.1.rect.h)))
+            .map(|(i, t)| (i, t.rect));
+        if let Some((i, r)) = best {
+            self.hover_tile = Some(i);
+            self.hover_pos = ((r.x + r.w * 0.5) as f32, (r.y + r.h * 0.5) as f32);
+        }
+    }
+
+    pub fn tile_for_node(&self, node: u32) -> Option<usize> {
+        let tree = self.tree.as_ref()?;
+        if self.tile_of_node.len() != tree.nodes.len() {
+            return None;
+        }
+        let mut cur = node;
+        for _ in 0..256 {
+            let idx = self.tile_of_node.get(cur as usize).copied().unwrap_or(NONE);
+            if idx != NONE {
+                return Some(idx as usize);
+            }
+            if cur == tree.root {
+                return None;
+            }
+            let parent = tree.node(cur).parent;
+            if parent == NONE {
+                return None;
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    // ── extensions ──────────────────────────────────────────────────────────────────────
+
+    fn schedule_extensions(&mut self, folder: u32) {
+        if let Some(cached) = self.ext_cache.get(&folder) {
+            self.extensions = cached.clone();
+            self.ext_pending = None;
+            self.ext_rx = None;
+            return;
+        }
+        let Some(tree) = self.tree.clone() else {
+            self.extensions.clear();
+            return;
+        };
+        if self.headless_sync {
+            let exts = tree.extensions(folder);
+            self.ext_cache.insert(folder, exts.clone());
+            self.extensions = exts;
+            self.ext_pending = None;
+            return;
+        }
+        let waker = self.waker.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ext_rx = Some(rx);
+        self.ext_pending = Some(folder);
+        self.extensions.clear();
+        std::thread::spawn(move || {
+            let exts = tree.extensions(folder);
+            let _ = tx.send((folder, exts));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    // ── CSV export ───────────────────────────────────────────────────────────────────────
+
+    pub fn suggested_csv_name(&self) -> String {
+        let base = match &self.source {
+            ScanSource::Directory(p) | ScanSource::MftFile(p) | ScanSource::CsvFile(p) => p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "scan".to_string()),
+            ScanSource::Multiple(v) => format!("{}folders", v.len()),
+        };
+        let clean: String = base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("{}.csv", clean.trim_matches('_'))
+    }
+
+    /// Export the current scan tree to CSV (synchronously in headless runs, on a worker thread
+    /// in the window with a footer notice when done).
+    pub fn export_csv_to(&mut self, path: PathBuf) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let mut path = path;
+        if path.extension().is_none() {
+            path.set_extension("csv");
+        }
+        if self.headless_sync {
+            match saffron_engine::csv::export_csv(&tree, &path) {
+                Ok(()) => {
+                    self.toast =
+                        Some((format!("Exported CSV: {}", path.display()), self.now + 3.5));
+                }
+                Err(e) => {
+                    self.toast = Some((format!("CSV export failed: {e}"), self.now + 4.5));
+                }
+            }
+            return;
+        }
+        let waker = self.waker.clone();
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.toast = Some(("Exporting CSV…".into(), self.now + 30.0));
+        let out = path.clone();
+        std::thread::spawn(move || {
+            let res = saffron_engine::csv::export_csv(&tree, &out)
+                .map(|_| out.clone())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    // ── meta text ───────────────────────────────────────────────────────────────────────
+
+    pub fn meta_text(&self) -> String {
+        let source_label = self.source.label();
+        let Some(tree) = &self.tree else {
+            if self.scanning {
+                return format!("scanning {source_label}…");
+            }
+            return source_label;
+        };
+        let root = tree.node(tree.root);
+        let mut parts = vec![
+            source_label,
+            format!("{} files", fmt_compact(root.files)),
+            format!("{} folders", fmt_compact(root.dirs)),
+            fmt_bytes(root.size),
+            format!("{} allocated", fmt_bytes(root.allocated)),
+            format!(
+                "{} in {:.2} s",
+                self.scan_method,
+                self.scan_elapsed_ms / 1000.0
+            ),
+        ];
+        if self.scan_errors > 0 {
+            parts.push(format!("{} errors", self.scan_errors));
+        }
+        parts.join("  ·  ")
+    }
+}
+
+/// Execute any scan source. Multiple folders are scanned one after another (the shared cancel
+/// token stops remaining folders) and merged under a synthetic root.
+fn run_scan_source(source: &ScanSource, opts: &ScanOptions) -> std::io::Result<Scan> {
+    match source {
+        ScanSource::Directory(path) => saffron_engine::scan(path, opts),
+        ScanSource::MftFile(path) => {
+            let root_name = mft_root_name(path);
+            saffron_engine::load_mft_auto(path, &root_name, opts)
+        }
+        ScanSource::CsvFile(path) => {
+            let tree = saffron_engine::csv::load_csv(path)?;
+            Ok(Scan {
+                tree,
+                method: MethodUsed::Csv,
+                elapsed: Duration::ZERO,
+                errors: 0,
+                cancelled: false,
+                fallback_reason: None,
+                mft: None,
+            })
+        }
+        ScanSource::Multiple(dirs) => {
+            let start = Instant::now();
+            let mut parts: Vec<(String, Tree)> = Vec::new();
+            let mut errors = 0u64;
+            let mut cancelled = false;
+            let mut fallback = None;
+            for dir in dirs {
+                if opts.cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let scan = saffron_engine::scan(dir, opts)?;
+                errors += scan.errors;
+                cancelled |= scan.cancelled;
+                if fallback.is_none() {
+                    fallback = scan.fallback_reason;
+                }
+                let path_text = dir.to_string_lossy().into_owned();
+                parts.push((path_text, scan.tree));
+                if scan.cancelled {
+                    break;
+                }
+            }
+            let tree = saffron_engine::merge_trees("Multiple folders", parts);
+            Ok(Scan {
+                tree,
+                method: MethodUsed::Walk,
+                elapsed: start.elapsed(),
+                errors,
+                cancelled,
+                fallback_reason: fallback,
+                mft: None,
+            })
+        }
+    }
+}
+
+fn mft_root_name(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && (bytes[1] == b':' || bytes[1] == b'_')
+    {
+        format!("{}:\\", bytes[0].to_ascii_uppercase() as char)
+    } else {
+        "MFT".to_string()
+    }
+}
+
+fn build_labels(tree: &Tree, tiles: &[Tile]) -> Vec<MapLabel> {
+    let mut out = Vec::new();
+    for t in tiles {
+        let n = tree.node(t.node);
+        let r = t.rect;
+        if n.is_dir {
+            if t.header >= 12.0 && r.w > 60.0 {
+                out.push(MapLabel {
+                    x: r.x as f32 + 4.0,
+                    y: r.y as f32,
+                    w: (r.w as f32 - 8.0).max(8.0),
+                    h: (t.header as f32).max(12.0),
+                    text: format!("{} ({})", n.name, fmt_bytes(n.size)),
+                    header: true,
+                });
+            }
+        } else if r.w > 78.0 && r.h > 18.0 {
+            out.push(MapLabel {
+                x: r.x as f32 + 4.0,
+                y: r.y as f32 + 2.0,
+                w: (r.w as f32 - 8.0).max(8.0),
+                h: 16.0,
+                text: n.name.to_string(),
+                header: false,
+            });
+        }
+    }
+    if out.len() > 350 {
+        out.sort_by(|a, b| (b.w * b.h).total_cmp(&(a.w * a.h)));
+        out.truncate(350);
+    }
+    out
+}

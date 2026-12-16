@@ -1,0 +1,1324 @@
+//! Headless Runtime tests for the Rune UI: real engine scans, virtualized rows, cached treemap,
+//! hover/selection overlays, keyboard, search, controls, splitter and async scan lifecycle.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use saffron_engine::{CancelToken, Method, Node, ScanOptions, Tree};
+
+use crate::state::{Basis, DepthMode, RowKind, ScanSource, State};
+use crate::util::*;
+use crate::{app_spec, view};
+
+const DT: f64 = 1.0 / 60.0;
+
+fn runtime(state: State) -> Runtime<State> {
+    app_spec()
+        .with_state(state)
+        .headless_runtime((WIN_W, WIN_H), Env::new(true, 1.0))
+}
+
+fn pump(rt: &mut Runtime<State>, frames: usize) {
+    for _ in 0..frames {
+        rt.frame(DT);
+    }
+}
+
+fn settle_map(rt: &mut Runtime<State>) {
+    for _ in 0..20 {
+        rt.frame(DT);
+        if rt.state.base.is_some() && rt.state.map_layout_matches() {
+            break;
+        }
+    }
+    pump(rt, 2);
+}
+
+fn has_key(rt: &Runtime<State>, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+fn mounted_rows(rt: &Runtime<State>) -> usize {
+    rt.elements()
+        .iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("row-")))
+        .count()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "saffron-ui-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_sample_dir() -> TempDir {
+    let dir = TempDir::new("sample");
+    fs::create_dir_all(dir.path().join("Alpha/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("Beta")).unwrap();
+    fs::write(dir.path().join("Alpha/a.txt"), b"hello").unwrap();
+    fs::write(dir.path().join("Alpha/sub/deep.bin"), vec![0u8; 8192]).unwrap();
+    fs::write(dir.path().join("Beta/b.log"), vec![0u8; 3000]).unwrap();
+    fs::write(dir.path().join("top.txt"), vec![0u8; 100]).unwrap();
+    dir
+}
+
+fn state_from_dir(dir: &Path) -> State {
+    let target = fs::canonicalize(dir).unwrap();
+    let mut s = State::new(target, true);
+    s.sync_scan();
+    assert!(s.tree.is_some(), "sync scan failed: {:?}", s.scan_error);
+    s
+}
+
+fn type_text(rt: &mut Runtime<State>, text: &str) {
+    for ch in text.chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(DT);
+    }
+}
+
+fn key(rt: &mut Runtime<State>, k: Key) {
+    rt.key(KeyEvent::from(k));
+    rt.frame(DT);
+}
+
+#[test]
+fn renders_scan_tree_treemap_extensions_and_interacts() {
+    let dir = make_sample_dir();
+    let state = state_from_dir(dir.path());
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    let root = rt.state.tree.as_ref().unwrap().root;
+    assert_eq!(rt.state.selected, root);
+    assert!(!rt.state.rows.is_empty());
+    assert!(!rt.state.tiles.is_empty());
+    assert!(rt.state.base.is_some());
+    assert!(rt.state.map_layout_matches());
+    assert_eq!(rt.state.depth, DepthMode::All);
+    assert_eq!(rt.state.basis, Basis::Logical);
+
+    for k in [
+        "header",
+        "search",
+        "types-btn",
+        "rescan-btn",
+        "export-csv-btn",
+        "tree-head",
+        "tree-viewport",
+        "treemap",
+        "treemap-base",
+        "types-panel",
+        "footer",
+        "sort-name",
+        "sort-size",
+        "basis-logical",
+        "basis-allocated",
+        "depth-all",
+    ] {
+        assert!(has_key(&rt, k), "missing element key {k}");
+    }
+    // Virtualized rows mount only a small window, not all rows.
+    let mounted = mounted_rows(&rt);
+    assert!(mounted >= 2 && mounted < 60, "mounted rows: {mounted}");
+    // Extensions for the root subtree: .txt, .bin, .log.
+    let exts: Vec<&str> = rt
+        .state
+        .extensions
+        .iter()
+        .map(|e| e.extension.as_str())
+        .collect();
+    assert!(exts.contains(&"txt") && exts.contains(&"bin") && exts.contains(&"log"));
+    let root_node = rt.state.tree.as_ref().unwrap().node(root);
+    assert_eq!(root_node.files, 4);
+    assert_eq!(root_node.size, 5 + 8192 + 3000 + 100);
+
+    let tree = rt.state.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    let beta = tree.find("Beta").unwrap();
+
+    // Single click highlights the Alpha folder only (does not expand/open it).
+    rt.click(&format!("row-d-{alpha}"));
+    pump(&mut rt, 3);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(!rt.state.selected_group);
+    assert_eq!(rt.state.cur_folder, alpha);
+    assert!(
+        !rt.state.expanded.contains(&alpha),
+        "single click must not expand"
+    );
+    assert!(
+        !rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::File && r.node == tree.find("Alpha/a.txt").unwrap()),
+        "single click must not open inline files"
+    );
+    let exts: Vec<&str> = rt
+        .state
+        .extensions
+        .iter()
+        .map(|e| e.extension.as_str())
+        .collect();
+    assert!(exts.contains(&"txt") && exts.contains(&"bin"));
+
+    // Selection overlay tracks the selected folder's treemap tile.
+    let sel_idx = rt.state.sel_tile.expect("selected folder has a tile");
+    let tile = rt.state.tiles[sel_idx];
+    let (map_rect, _) = rt.presented("treemap").expect("treemap presented");
+    let (overlay, _) = rt
+        .presented("selection-overlay")
+        .expect("selection overlay presented");
+    assert!((overlay[0] - (map_rect[0] + tile.rect.x as f32)).abs() < 0.6);
+    assert!((overlay[1] - (map_rect[1] + tile.rect.y as f32)).abs() < 0.6);
+    assert!((overlay[2] - tile.rect.w as f32).abs() < 0.6);
+    assert!((overlay[3] - tile.rect.h as f32).abs() < 0.6);
+
+    // Hover a different leaf tile (top.txt): hover overlay + tooltip appear; selection unchanged.
+    let top_file = tree.find("top.txt").unwrap();
+    let top_tile = rt
+        .state
+        .tile_for_node(top_file)
+        .expect("top.txt has a tile");
+    let r = rt.state.tiles[top_tile].rect;
+    let (mx, my) = (
+        map_rect[0] + (r.x + r.w * 0.5) as f32,
+        map_rect[1] + (r.y + r.h * 0.5) as f32,
+    );
+    rt.pointer_move(mx, my);
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.hover_tile, Some(top_tile));
+    assert!(rt.presented("hover-overlay").is_some());
+    assert!(rt.presented("map-tip").is_some());
+    assert_eq!(rt.state.selected, alpha, "hover must not change selection");
+
+    // Expand Alpha with its disclosure button. The loose-files group comes first
+    // and is collapsed; its file rows are only mounted after expanding the group.
+    rt.click(&format!("exp-{alpha}"));
+    pump(&mut rt, 2);
+    assert!(rt.state.expanded.contains(&alpha));
+    let group_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.kind == RowKind::FilesGroup && r.node == alpha)
+        .expect("Alpha loose-files group row");
+    let sub_idx = rt
+        .state
+        .rows
+        .iter()
+        .position(|r| r.kind == RowKind::Dir && r.node == tree.find("Alpha/sub").unwrap())
+        .expect("Alpha/sub row");
+    assert!(
+        group_idx < sub_idx,
+        "files group comes before child folders"
+    );
+    assert!(
+        !rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::File && r.node == tree.find("Alpha/a.txt").unwrap())
+    );
+
+    // Clicking the files group only highlights it; its expander reveals the loose files.
+    rt.click(&format!("row-g-{alpha}"));
+    pump(&mut rt, 2);
+    assert!(rt.state.selected_group);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(!rt.state.files_open.contains(&alpha));
+    rt.click(&format!("files-exp-{alpha}"));
+    pump(&mut rt, 2);
+    assert!(rt.state.files_open.contains(&alpha));
+    assert!(
+        rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::File && r.node == tree.find("Alpha/a.txt").unwrap())
+    );
+
+    // Clicking the inline file row highlights it without opening anything.
+    let alpha_file = tree.find("Alpha/a.txt").unwrap();
+    rt.click(&format!("row-f-{alpha_file}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.selected, alpha_file);
+    assert!(!rt.state.selected_group);
+
+    // Clicking the top.txt treemap tile reveals/selects it in the tree.
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    pump(&mut rt, 3);
+    assert_eq!(rt.state.selected, top_file);
+    assert_eq!(rt.state.cur_folder, root);
+    assert_eq!(rt.state.tiles[top_tile].node, top_file);
+    let _ = beta;
+
+    // Breadcrumb click goes back to the root.
+    rt.click(&format!("crumb-{root}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.cur_folder, root);
+    assert_eq!(rt.state.selected, root);
+
+    // Collapse Alpha with its disclosure button.
+    assert!(rt.state.expanded.contains(&alpha));
+    rt.click(&format!("exp-{alpha}"));
+    pump(&mut rt, 2);
+    assert!(
+        !rt.state.expanded.contains(&alpha),
+        "expander collapses Alpha"
+    );
+
+    // Keyboard: blur any focus and collapse the root files group (left open by revealing
+    // top.txt) so the rows are root -> root files group -> Alpha. Right expands Alpha, Right
+    // again moves into its files group, expands it, then selects the first file; Left goes back
+    // out to the parent folder.
+    if rt.state.files_open.contains(&root) {
+        rt.click(&format!("files-exp-{root}"));
+        pump(&mut rt, 2);
+    }
+    rt.update(|_, tx| tx.blur());
+    rt.frame(DT);
+    key(&mut rt, Key::Down);
+    assert!(
+        rt.state.selected_group,
+        "ArrowDown selects the files group row"
+    );
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, alpha, "ArrowDown selects Alpha");
+    assert!(!rt.state.expanded.contains(&alpha));
+    key(&mut rt, Key::Right);
+    assert!(rt.state.expanded.contains(&alpha), "Right expands Alpha");
+    key(&mut rt, Key::Right);
+    assert!(rt.state.selected_group, "Right enters the files group");
+    key(&mut rt, Key::Right);
+    assert!(
+        rt.state.files_open.contains(&alpha),
+        "Right expands the files group"
+    );
+    key(&mut rt, Key::Right);
+    assert_eq!(
+        rt.state.selected, alpha_file,
+        "Right moves into the loose file"
+    );
+    // Left on a file highlights its parent folder (keeping it expanded/opened).
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(!rt.state.selected_group);
+    assert_eq!(rt.state.cur_folder, alpha);
+    assert!(rt.state.expanded.contains(&alpha));
+    // Left on the highlighted expanded folder collapses it without leaving it.
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(!rt.state.expanded.contains(&alpha));
+    // Left on the collapsed folder highlights its parent row (still expanded).
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.selected, root);
+    assert_eq!(rt.state.cur_folder, root);
+    assert!(rt.state.expanded.contains(&root));
+    // Left on the highlighted expanded root collapses it too.
+    key(&mut rt, Key::Left);
+    assert!(rt.state.expanded.contains(&alpha) == false);
+    assert_eq!(rt.state.selected, root);
+    assert!(!rt.state.expanded.contains(&root));
+    // Right expands the highlighted collapsed root again; Backspace is still a quick "go up".
+    key(&mut rt, Key::Right);
+    assert!(rt.state.expanded.contains(&root));
+    key(&mut rt, Key::Enter);
+    assert!(rt.state.expanded.contains(&root));
+
+    // Search: "/" focuses the field, typing debounces and opens results, clicking reveals.
+    key(&mut rt, Key::Text("/".into()));
+    type_text(&mut rt, "deep");
+    rt.frame(0.3);
+    pump(&mut rt, 3);
+    assert!(rt.state.search_open);
+    assert!(!rt.state.search_pending);
+    let res = rt.state.search_results.as_ref().expect("search results");
+    assert_eq!(res.matches, 1, "deep matches only deep.bin");
+    assert!(has_key(&rt, "search-results"));
+    assert!(rt.state.search.text == "deep");
+    rt.click("hit-0");
+    pump(&mut rt, 3);
+    assert!(!rt.state.search_open);
+    assert_eq!(
+        rt.state.selected,
+        tree.find("Alpha/sub/deep.bin").unwrap(),
+        "clicking hit reveals the file"
+    );
+}
+
+fn big_tree() -> Tree {
+    let mut t = Tree::with_root("/");
+    for i in 0..10u64 {
+        let d = t.push(0, Node::new(format!("dir-{i:02}"), true));
+        for j in 0..200u64 {
+            let mut f = Node::new(format!("f-{j:03}.dat"), false);
+            f.size = 1024 + ((i * 17 + j) % 13) * 512;
+            f.allocated = f.size.div_ceil(4096) * 4096;
+            t.push(d, f);
+        }
+    }
+    for i in 0..10_000u64 {
+        let mut f = Node::new(format!("root-{i:05}.dat"), false);
+        f.size = 512 + (i % 7) * 128;
+        f.allocated = 4096;
+        t.push(0, f);
+    }
+    t.compute_totals();
+    t
+}
+
+#[test]
+fn virtualized_rows_controls_sort_splitter_and_search_on_large_tree() {
+    let mut state = State::from_tree(PathBuf::from("/synthetic"), big_tree(), true);
+    // Ensure first frame uses the real map size.
+    state.map_dirty = true;
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    // Root row + loose-files group (collapsed) + 10 folder rows.
+    assert_eq!(rt.state.rows.len(), 1 + 1 + 10);
+    assert_eq!(rt.state.rows[1].kind, RowKind::FilesGroup);
+    assert!(rt.state.files_open.is_empty());
+    let mounted = mounted_rows(&rt);
+    assert!(
+        mounted >= 10 && mounted < 30,
+        "expected only the 12 visible rows mounted, got {mounted}"
+    );
+    // Expanding the loose-files group lists every inline file (no 5000-row truncation),
+    // still virtualized so only a small window of rows is mounted.
+    rt.click("files-exp-0");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.rows.len(), 1 + 1 + 10_000 + 10);
+    let mounted = mounted_rows(&rt);
+    assert!(
+        mounted >= 10 && mounted < 120,
+        "expected a small mounted window of 10,012 rows, got {mounted}"
+    );
+    rt.click("files-exp-0");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.rows.len(), 12);
+    assert!(
+        rt.state.tiles.len() > 500,
+        "tiles: {}",
+        rt.state.tiles.len()
+    );
+    assert!(rt.state.tiles.iter().any(|t| t.depth > 0));
+
+    // Sorting by name ascending reorders folders and files.
+    rt.click("sort-name");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.sort_key, saffron_engine::SortKey::Name);
+    assert!(!rt.state.sort_desc);
+    let tree = rt.state.tree.clone().unwrap();
+    let first_child = rt
+        .state
+        .rows
+        .iter()
+        .find(|r| r.kind == RowKind::Dir && r.depth > 0)
+        .expect("first child folder row")
+        .node;
+    assert_eq!(tree.node(first_child).name.as_ref(), "dir-00");
+
+    // Basis toggle rebuilds the cached treemap for allocated sizes.
+    let before_tiles = rt.state.tiles.len();
+    let before_area: f64 = rt.state.tiles.iter().map(|t| t.rect.w * t.rect.h).sum();
+    rt.click("basis-allocated");
+    pump(&mut rt, 3);
+    assert_eq!(rt.state.basis, Basis::Allocated);
+    assert!(rt.state.base.is_some());
+    assert!(rt.state.map_layout_matches());
+    assert!(rt.state.tiles.len() > 0 && before_tiles > 0 && before_area > 0.0);
+
+    // Depth 1 lays out only the root's children (all depth-0 tiles).
+    rt.click("depth-1");
+    pump(&mut rt, 3);
+    assert_eq!(rt.state.depth, DepthMode::One);
+    assert!(!rt.state.tiles.is_empty());
+    assert!(rt.state.tiles.iter().all(|t| t.depth == 0));
+    rt.click("depth-all");
+    pump(&mut rt, 3);
+    assert_eq!(rt.state.depth, DepthMode::All);
+    assert!(rt.state.tiles.iter().any(|t| t.depth > 0));
+
+    // The treemap spans the full window width below both the tree and the extensions panel.
+    let (map_rect, _) = rt.presented("treemap").expect("treemap presented");
+    assert!(
+        (map_rect[2] - WIN_W).abs() <= 1.0,
+        "map should span full width, got {} of {WIN_W}",
+        map_rect[2]
+    );
+
+    // Drag the vertical splitter between tree and extensions panel: panel grows, tree shrinks.
+    let (panel_before, _) = rt.presented("types-panel").expect("types panel presented");
+    let types_w_before = rt.state.types_w;
+    let (vsx, vsy) = rt.find("types-splitter").expect("types splitter");
+    rt.pointer_down(vsx, vsy);
+    rt.pointer_move(vsx - 30.0, vsy);
+    rt.pointer_move(vsx - 60.0, vsy);
+    rt.pointer_up(vsx - 60.0, vsy);
+    pump(&mut rt, 3);
+    let (panel_after, _) = rt.presented("types-panel").expect("types panel after drag");
+    assert!(
+        rt.state.types_w > types_w_before + 40.0,
+        "types panel width {} -> {}",
+        types_w_before,
+        rt.state.types_w
+    );
+    assert!(panel_after[2] > panel_before[2] + 40.0);
+    assert!(
+        rt.state.types_drag_start_w == TYPES_W,
+        "drag keeps its starting width"
+    );
+
+    // Toggling the Types panel hides it and widens the tree pane (map stays full width).
+    let (tree_before, _) = rt.presented("tree-pane").expect("tree pane");
+    rt.click("types-btn");
+    pump(&mut rt, 4);
+    settle_map(&mut rt);
+    assert!(!rt.state.show_types);
+    assert!(!has_key(&rt, "types-panel"));
+    let (tree_after, _) = rt.presented("tree-pane").expect("tree pane widened");
+    assert!(
+        tree_after[2] > tree_before[2] + 50.0,
+        "tree should widen: {} -> {}",
+        tree_before[2],
+        tree_after[2]
+    );
+    let (map_rect_hidden, _) = rt.presented("treemap").expect("treemap after hide");
+    assert!((map_rect_hidden[2] - WIN_W).abs() <= 1.0);
+    assert!(rt.state.map_layout_matches());
+
+    // Drag the horizontal splitter down: tree pane grows, map shrinks, map rebuilds.
+    let frac_before = rt.state.split_frac;
+    let (sx, sy) = rt.find("splitter").expect("splitter");
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx, sy + 25.0);
+    rt.pointer_move(sx, sy + 70.0);
+    rt.pointer_up(sx, sy + 70.0);
+    pump(&mut rt, 4);
+    settle_map(&mut rt);
+    assert!(
+        rt.state.split_frac > frac_before + 0.05,
+        "splitter fraction {} -> {}",
+        frac_before,
+        rt.state.split_frac
+    );
+    assert!(rt.state.map_layout_matches());
+
+    // Search from the field: type, wait for debounce, results appear and reveal on click.
+    rt.click("search");
+    type_text(&mut rt, "root-00000");
+    rt.frame(0.3);
+    pump(&mut rt, 3);
+    let res = rt.state.search_results.as_ref().expect("search results");
+    assert!(res.matches >= 1, "matches: {}", res.matches);
+    assert!(has_key(&rt, "search-results"));
+    rt.click("hit-0");
+    pump(&mut rt, 3);
+    let sel = rt.state.selected;
+    let t = rt.state.tree.clone().unwrap();
+    assert!(t.node(sel).name.starts_with("root-"));
+    assert!(!rt.state.search_open);
+}
+
+#[test]
+fn scanning_overlay_and_async_scan_lifecycle() {
+    let dir = make_sample_dir();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    let state = State::new(target.clone(), false);
+    let mut rt = runtime(state);
+    // Setup starts the background scan; pump frames until it finishes.
+    let mut done = false;
+    for _ in 0..600 {
+        rt.frame(DT);
+        if !rt.state.scanning && rt.state.tree.is_some() && rt.state.ext_pending.is_none() {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        done,
+        "async scan did not finish (scanning={}, error={:?})",
+        rt.state.scanning, rt.state.scan_error
+    );
+    pump(&mut rt, 2);
+    assert!(rt.state.tree.is_some());
+    assert!(!rt.state.rows.is_empty());
+    assert!(!rt.state.tiles.is_empty());
+    assert!(!rt.state.extensions.is_empty());
+    assert!(!has_key(&rt, "scanning-overlay"));
+
+    // Select Alpha, then rescan: the UI returns to the same folder path.
+    let tree = rt.state.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    rt.click(&format!("row-d-{alpha}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.cur_folder, alpha);
+    rt.click("rescan-btn");
+    let mut finished = false;
+    for _ in 0..600 {
+        rt.frame(DT);
+        if !rt.state.scanning
+            && rt.state.tree.is_some()
+            && rt.state.cur_folder != 0
+            && rt.state.cur_folder != alpha
+        {
+            finished = true;
+            break;
+        }
+        if rt.state.scanning {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // If the rescan completed synchronously between frames, also accept.
+    if !finished && !rt.state.scanning && rt.state.tree.is_some() {
+        finished = true;
+    }
+    assert!(finished, "rescan did not finish");
+    pump(&mut rt, 3);
+    let tree2 = rt.state.tree.clone().unwrap();
+    assert_eq!(tree2.node(rt.state.cur_folder).name.as_ref(), "Alpha");
+    assert!(tree2.find("Alpha/sub/deep.bin").is_some());
+
+    // Scanning overlay renders with progress and a Cancel button, blocking the view behind it.
+    let mut overlay_state = State::new(target, true);
+    overlay_state.sync_scan();
+    overlay_state.tree = None;
+    overlay_state.scanning = true;
+    overlay_state.progress_snapshot = saffron_engine::ProgressSnapshot {
+        files: 1200,
+        dirs: 40,
+        bytes: 5_000_000,
+        allocated: 6_000_000,
+        errors: 0,
+        io_bytes: 0,
+        elapsed_ms: 900.0,
+        done: false,
+    };
+    let mut o_rt = runtime(overlay_state);
+    o_rt.frame(DT);
+    assert!(o_rt.presented("scanning-overlay").is_some());
+    assert!(has_key(&o_rt, "cancel-scan"));
+    assert!(!has_key(&o_rt, "treemap"));
+}
+
+#[test]
+fn view_function_renders_scanning_scene_without_tree() {
+    let dir = make_sample_dir();
+    let mut state = state_from_dir(dir.path());
+    state.tree = None;
+    state.scanning = true;
+    state.scan_error = None;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(has_key(&rt, "scanning-overlay"));
+    let _ = view::view;
+}
+
+#[test]
+fn error_and_cancelled_initial_scan_show_start_screen_messages() {
+    let target = PathBuf::from("/nonexistent/saffron-test-path");
+    let mut s = State::new(target, true);
+    s.sync_scan();
+    assert!(s.tree.is_none());
+    assert!(s.scan_error.is_some());
+    let mut rt = runtime(s);
+    rt.frame(DT);
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "start-screen"));
+    assert!(has_key(&rt, "scan-btn"));
+    assert!(has_key(&rt, "path-input"));
+    assert!(!has_key(&rt, "treemap"));
+
+    let dir = make_sample_dir();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    let mut state = State::new(target.clone(), true);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let opts = ScanOptions {
+        method: Method::Walk,
+        cancel,
+        ..Default::default()
+    };
+    let scan = saffron_engine::scan(&target, &opts).unwrap();
+    assert!(scan.cancelled);
+    state.apply_scan(scan);
+    assert!(state.tree.is_none());
+    assert_eq!(state.scan_error.as_deref(), Some("Scan cancelled"));
+    let mut rt = runtime(state);
+    rt.frame(DT);
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "start-screen"));
+    assert!(has_key(&rt, "scan-btn"));
+    assert!(!has_key(&rt, "treemap"));
+}
+
+#[test]
+fn start_screen_never_scans_automatically_and_scans_on_click() {
+    let dir = make_sample_dir();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    let target_s = target.to_string_lossy().to_string();
+
+    // Fresh idle state with the temp folder typed in; nothing scans until Scan is clicked.
+    let mut state = State::new_idle(true);
+    assert!(state.tree.is_none());
+    assert!(!state.scanning);
+    state.target_input.replace_text(&target_s);
+    state.last_input_path.clear();
+    let mut rt = runtime(state);
+    rt.frame(DT);
+    pump(&mut rt, 3);
+
+    assert!(rt.state.tree.is_none());
+    assert!(!rt.state.scanning);
+    for k in [
+        "start-screen",
+        "start-header",
+        "scan-select",
+        "drive-select",
+        "scan-btn",
+        "path-input",
+        "scan-info",
+        "start-ready",
+    ] {
+        assert!(has_key(&rt, k), "missing start-screen key {k}");
+    }
+    assert!(!has_key(&rt, "treemap"));
+    assert!(!has_key(&rt, "tree-viewport"));
+    assert!(rt.state.drive_info.is_some());
+    assert!(has_key(&rt, "new-scan-btn") == false);
+
+    // Drive dropdown opens, lists drives, selecting one does not start a scan.
+    rt.click("drive-select");
+    pump(&mut rt, 2);
+    assert!(rt.state.picker_open);
+    assert!(has_key(&rt, "drive-list"));
+    assert!(has_key(&rt, "drive-0"));
+    for k in ["pick-folder", "pick-multi", "pick-mft", "pick-csv"] {
+        assert!(has_key(&rt, k), "missing start-screen picker action {k}");
+    }
+    rt.click("drive-0");
+    pump(&mut rt, 2);
+    assert!(!rt.state.picker_open);
+    assert_eq!(rt.state.target_input.text, rt.state.drives[0].path);
+    assert!(rt.state.tree.is_none());
+    assert!(!rt.state.scanning);
+
+    // Type the temp folder and click Scan: results replace the start screen.
+    rt.state.target_input.replace_text(&target_s);
+    rt.state.last_input_path.clear();
+    rt.frame(DT);
+    pump(&mut rt, 2);
+    rt.click("scan-btn");
+    pump(&mut rt, 4);
+    settle_map(&mut rt);
+    assert!(rt.state.tree.is_some());
+    assert!(!rt.state.scanning);
+    assert!(has_key(&rt, "treemap"));
+    assert!(has_key(&rt, "tree-viewport"));
+    assert!(!has_key(&rt, "start-screen"));
+    assert!(has_key(&rt, "new-scan-btn"));
+
+    // New Scan returns to the start screen with the path preserved and no auto-scan.
+    rt.click("new-scan-btn");
+    pump(&mut rt, 3);
+    assert!(rt.state.tree.is_none());
+    assert!(!rt.state.scanning);
+    assert!(has_key(&rt, "start-screen"));
+    assert!(has_key(&rt, "scan-btn"));
+    assert_eq!(rt.state.target_input.text, target_s);
+    assert!(rt.state.rows.is_empty());
+}
+
+#[test]
+fn windows_explorer_commands_quote_paths_with_spaces() {
+    // Explorer's /select, switch must have only the path quoted; quoting the whole argument
+    // (as std::process::Command::arg does) made Explorer open Documents for paths with spaces.
+    let path = r"C:\Users\Ahmed Taha\AppData\Local\NVIDIA\DXCache\fc52a9d9e0df0272.nvph";
+    assert_eq!(
+        crate::actions::windows_reveal_arg(path),
+        r#"/select,"C:\Users\Ahmed Taha\AppData\Local\NVIDIA\DXCache\fc52a9d9e0df0272.nvph""#
+    );
+    let dir = r"C:\Users\Ahmed Taha\Desktop";
+    assert_eq!(
+        crate::actions::windows_open_arg(dir),
+        r#""C:\Users\Ahmed Taha\Desktop""#
+    );
+    // Simple paths remain quoted the same way.
+    assert_eq!(
+        crate::actions::windows_reveal_arg(r"C:\Windows\notepad.exe"),
+        r#"/select,"C:\Windows\notepad.exe""#
+    );
+    // Drive roots end with a backslash: leave them unquoted so the trailing `\` isn't escaped.
+    assert_eq!(crate::actions::windows_open_arg(r"C:\"), r"C:\");
+    assert_eq!(crate::actions::windows_reveal_arg(r"C:\"), r"/select,C:\");
+}
+
+#[test]
+fn left_arrow_collapses_files_group_then_folder_step_by_step() {
+    let dir = make_sample_dir();
+    let state = state_from_dir(dir.path());
+    let tree = state.tree.clone().unwrap();
+    let root = tree.root;
+    let alpha = tree.find("Alpha").unwrap();
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    // Open root loose files, expand Alpha, open its loose files, highlight Alpha's group.
+    rt.click(&format!("files-exp-{root}"));
+    pump(&mut rt, 2);
+    rt.click(&format!("exp-{alpha}"));
+    pump(&mut rt, 2);
+    rt.click(&format!("files-exp-{alpha}"));
+    pump(&mut rt, 2);
+    rt.click(&format!("row-g-{alpha}"));
+    pump(&mut rt, 2);
+    assert!(rt.state.selected_group && rt.state.files_open.contains(&alpha));
+    assert!(rt.state.expanded.contains(&alpha));
+
+    // Left 1: collapse the loose-files group; selection stays on the group row.
+    key(&mut rt, Key::Left);
+    assert!(
+        !rt.state.files_open.contains(&alpha),
+        "Left collapses the files group"
+    );
+    assert!(rt.state.selected_group, "group stays highlighted");
+    assert_eq!(rt.state.selected, alpha);
+    assert!(rt.state.expanded.contains(&alpha), "folder stays expanded");
+
+    // Left 2: highlight the Alpha folder row (nothing collapsed yet).
+    key(&mut rt, Key::Left);
+    assert!(!rt.state.selected_group);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(rt.state.expanded.contains(&alpha));
+
+    // Left 3: collapse the highlighted folder, staying on it.
+    key(&mut rt, Key::Left);
+    assert!(
+        !rt.state.expanded.contains(&alpha),
+        "Left collapses the folder"
+    );
+    assert_eq!(rt.state.selected, alpha);
+    assert_eq!(rt.state.cur_folder, alpha);
+
+    // Left 4: highlight the parent root folder row (still expanded).
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.selected, root);
+    assert_eq!(rt.state.cur_folder, root);
+    assert!(rt.state.expanded.contains(&root));
+
+    // Left 5: collapse the root folder; Left again on collapsed root is a no-op.
+    key(&mut rt, Key::Left);
+    assert!(!rt.state.expanded.contains(&root));
+    assert_eq!(rt.state.selected, root);
+    let before = rt.state.selected;
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.selected, before);
+    assert!(!rt.state.expanded.contains(&root));
+}
+
+#[test]
+fn windows_relaunch_arguments_are_quoted_for_elevation() {
+    assert_eq!(
+        crate::actions::windows_quote_arg(r"C:\Users\Ahmed Taha\My Docs"),
+        r#""C:\Users\Ahmed Taha\My Docs""#
+    );
+    assert_eq!(crate::actions::windows_quote_arg(r"C:\"), r"C:\");
+    assert_eq!(
+        crate::actions::windows_quote_arg(r"C:\Trailing Folder\"),
+        r#""C:\Trailing Folder\\""#
+    );
+    assert_eq!(
+        crate::actions::windows_quote_arg(r#"C:\A "quoted" path"#),
+        r#""C:\A \"quoted\" path""#
+    );
+    assert_eq!(
+        crate::actions::windows_relaunch_params(&[
+            r"C:\Users\Ahmed Taha\Downloads".into(),
+            "--method".into(),
+            "mft".into(),
+            "--elevated".into(),
+        ]),
+        r#""C:\Users\Ahmed Taha\Downloads" --method mft --elevated"#
+    );
+    assert_eq!(
+        crate::actions::windows_relaunch_params(&["--elevated".into()]),
+        "--elevated"
+    );
+}
+
+#[test]
+fn context_menu_properties_and_side_panel_work() {
+    let dir = make_sample_dir();
+    let state = state_from_dir(dir.path());
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    let tree = rt.state.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    let file = tree.find("Alpha/a.txt").unwrap();
+
+    // Right-click the Alpha folder row: an Explorer-style context menu opens; nothing launches.
+    let (ax, ay) = rt
+        .find(&format!("row-d-{alpha}"))
+        .expect("Alpha row mounted");
+    rt.secondary_down(ax, ay);
+    rt.secondary_up(ax, ay);
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.context_menu.map(|m| m.node), Some(alpha));
+    assert!(has_key(&rt, "context-menu"));
+    assert!(has_key(&rt, "context-backdrop"));
+    for k in [
+        "ctx-open",
+        "ctx-reveal",
+        "ctx-copy-path",
+        "ctx-copy-name",
+        "ctx-properties",
+        "ctx-delete",
+    ] {
+        assert!(has_key(&rt, k), "missing context menu item {k}");
+    }
+
+    // Clicking outside closes the menu without changing selection.
+    rt.click("context-backdrop");
+    pump(&mut rt, 2);
+    assert!(rt.state.context_menu.is_none());
+    assert!(!has_key(&rt, "context-menu"));
+    assert_eq!(rt.state.selected, tree.root);
+
+    // Expand Alpha and its loose-files group so the file row mounts, then right-click it.
+    rt.click(&format!("exp-{alpha}"));
+    pump(&mut rt, 2);
+    rt.click(&format!("files-exp-{alpha}"));
+    pump(&mut rt, 2);
+    assert!(
+        rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::File && r.node == file),
+        "Alpha/a.txt row is listed"
+    );
+    let (fx, fy) = rt.find(&format!("row-f-{file}")).expect("file row mounted");
+    rt.secondary_down(fx, fy);
+    rt.secondary_up(fx, fy);
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.context_menu.map(|m| m.node), Some(file));
+
+    // Copy path closes the menu and shows a status notice.
+    rt.click("ctx-copy-path");
+    pump(&mut rt, 2);
+    assert!(rt.state.context_menu.is_none());
+    assert!(rt.state.toast.is_some());
+
+    // Properties opens a dialog with the selected node's details; Escape closes it.
+    rt.secondary_down(fx, fy);
+    rt.secondary_up(fx, fy);
+    pump(&mut rt, 2);
+    rt.click("ctx-properties");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.properties_node, Some(file));
+    assert!(has_key(&rt, "properties-dialog"));
+    assert!(has_key(&rt, "props-close"));
+    assert!(has_key(&rt, "props-ok"));
+    key(&mut rt, Key::Escape);
+    pump(&mut rt, 2);
+    assert!(rt.state.properties_node.is_none());
+    assert!(!has_key(&rt, "properties-dialog"));
+
+    // Right-clicking a treemap tile opens the same context menu for that tile's node.
+    rt.click(&format!("row-d-{alpha}"));
+    pump(&mut rt, 2);
+    // Rebuild map for root and pick a tile.
+    let root = tree.root;
+    rt.state.reveal_node_sync(root);
+    rt.state.rebuild_map_if_ready();
+    pump(&mut rt, 1);
+    settle_map(&mut rt);
+    let tile = rt
+        .state
+        .tiles
+        .iter()
+        .find(|t| {
+            let n = tree.node(t.node);
+            !n.is_dir && t.rect.w > 3.0 && t.rect.h > 3.0
+        })
+        .copied()
+        .expect("a visible file tile");
+    let (map_rect, _) = rt.presented("treemap").expect("treemap");
+    let tx = map_rect[0] + (tile.rect.x + tile.rect.w * 0.5) as f32;
+    let ty = map_rect[1] + (tile.rect.y + tile.rect.h * 0.5) as f32;
+    rt.secondary_down(tx, ty);
+    rt.secondary_up(tx, ty);
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.context_menu.map(|m| m.node), Some(tile.node));
+    assert!(has_key(&rt, "context-menu"));
+    key(&mut rt, Key::Escape);
+    pump(&mut rt, 2);
+    assert!(rt.state.context_menu.is_none());
+}
+
+fn make_hidden_dir() -> TempDir {
+    let dir = TempDir::new("hidden");
+    fs::create_dir_all(dir.path().join(".secret_dir")).unwrap();
+    fs::write(dir.path().join(".secret_dir/inside.txt"), b"hidden child").unwrap();
+    fs::write(dir.path().join(".secret_file"), b"dot file").unwrap();
+    fs::write(dir.path().join("visible.txt"), b"visible").unwrap();
+    dir
+}
+
+fn temp_file_path(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "saffron-test-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir.join(format!("{tag}.csv"))
+}
+
+#[test]
+fn start_screen_extras_stage_multiple_mft_csv_and_export_roundtrip() {
+    let dir1 = make_sample_dir();
+    let dir2 = TempDir::new("multi2");
+    fs::write(dir2.path().join("second.txt"), b"second folder").unwrap();
+    let t1 = fs::canonicalize(dir1.path()).unwrap();
+    let t2 = fs::canonicalize(dir2.path()).unwrap();
+
+    // Native "Select Folder..." staging updates the editable path + directory source.
+    let mut folder_state = State::new_idle(true);
+    folder_state.choose_folder_path(t1.clone());
+    assert!(folder_state.start_source.is_none());
+    assert!(matches!(&folder_state.source, ScanSource::Directory(p) if p == &t1));
+    assert_eq!(folder_state.target_input.text, t1.to_string_lossy());
+    folder_state.scan_from_start();
+    assert!(folder_state.tree.is_some());
+
+    // Native "Select Multiple..." stages several folders, then Scan merges them under a
+    // synthetic root with each selected folder shown/path-resolved correctly.
+    let mut state = State::new_idle(true);
+    state.choose_folders_paths(vec![t1.clone(), t2.clone()]);
+    assert!(matches!(&state.start_source, Some(ScanSource::Multiple(v)) if v.len() == 2));
+    assert_eq!(state.start_source.as_ref().unwrap().label(), "2 folders");
+    state.scan_from_start();
+    assert!(state.tree.is_some());
+    assert_eq!(state.source.label(), "2 folders");
+    let tree = state.tree.clone().unwrap();
+    let kids: Vec<String> = tree
+        .children(tree.root)
+        .map(|c| tree.node(c).name.to_string())
+        .collect();
+    assert!(kids.contains(&t1.to_string_lossy().into_owned()));
+    assert!(kids.contains(&t2.to_string_lossy().into_owned()));
+    let note = tree
+        .find(&format!("{}/Alpha/a.txt", t1.to_string_lossy()))
+        .expect("merged path resolves to nested file");
+    assert_eq!(tree.node(note).size, 5);
+    assert!(
+        tree.find(&format!("{}/second.txt", t2.to_string_lossy()))
+            .is_some()
+    );
+
+    // Export CSV (synchronous in headless mode) and open the exported CSV from the start
+    // screen in a fresh state; the tree round-trips with paths intact.
+    let csv_path = temp_file_path("saffron-export");
+    state.export_csv_to(csv_path.clone());
+    assert!(csv_path.is_file());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.0.starts_with("Exported CSV:"))
+    );
+    let csv_text = fs::read_to_string(&csv_path).unwrap();
+    assert!(
+        csv_text
+            .starts_with("Depth,Path,Name,Type,Size,Allocated,Modified,Attributes,Files,Folders")
+    );
+    let mut csv_state = State::new_idle(true);
+    csv_state.choose_csv_path(csv_path.clone());
+    assert!(matches!(&csv_state.start_source, Some(ScanSource::CsvFile(p)) if p == &csv_path));
+    assert!(
+        csv_state
+            .start_source
+            .as_ref()
+            .unwrap()
+            .label()
+            .starts_with("CSV file ")
+    );
+    csv_state.scan_from_start();
+    assert!(csv_state.tree.is_some());
+    assert_eq!(csv_state.scan_method, "csv");
+    let tree2 = csv_state.tree.clone().unwrap();
+    assert_eq!(tree2.len(), tree.len());
+    assert!(
+        tree2
+            .find(&format!("{}/Alpha/a.txt", t1.to_string_lossy()))
+            .is_some()
+    );
+    assert_ne!(tree2.node(tree2.root).size, 0);
+    let _ = fs::remove_dir_all(csv_path.parent().unwrap());
+
+    // MFT file staging: missing file errors on Scan; existing file labels as MFT source.
+    let mut mft_state = State::new_idle(true);
+    let missing = PathBuf::from("/nonexistent/saffron-test.mft");
+    mft_state.choose_mft_path(missing);
+    assert_eq!(
+        mft_state.start_source.as_ref().unwrap().label(),
+        "MFT file /nonexistent/saffron-test.mft"
+    );
+    mft_state.scan_from_start();
+    assert!(mft_state.tree.is_none());
+    assert!(mft_state.scan_error.is_some());
+}
+
+#[test]
+fn hidden_dot_files_and_folders_are_listed_and_dimmed() {
+    let dir = make_hidden_dir();
+    let state = state_from_dir(dir.path());
+    let tree = state.tree.clone().unwrap();
+    let hdir = tree.find(".secret_dir").expect("dot-folder scanned");
+    let hfile = tree.find(".secret_file").expect("dot-file scanned");
+    let vfile = tree.find("visible.txt").unwrap();
+    assert!(crate::state::node_hidden(tree.node(hdir)));
+    assert!(crate::state::node_hidden(tree.node(hfile)));
+    assert!(!crate::state::node_hidden(tree.node(vfile)));
+    assert_ne!(tree.node(hdir).attributes & 0x2, 0);
+    assert_ne!(tree.node(hfile).attributes & 0x2, 0);
+
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+    assert!(
+        rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::Dir && r.node == hdir),
+        "dot-folder row is present in the tree"
+    );
+    assert!(
+        rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::FilesGroup && r.node == tree.root),
+        "loose-files group is present"
+    );
+    rt.click("files-exp-0");
+    pump(&mut rt, 2);
+    assert!(
+        rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::File && r.node == hfile),
+        "hidden dot-file appears in the loose files list"
+    );
+    assert!(has_key(&rt, &format!("row-d-{hdir}")));
+    assert!(has_key(&rt, &format!("row-f-{hfile}")));
+}
+
+#[test]
+fn delete_key_confirmations_cite_full_path_and_delete_after_confirm() {
+    let dir = make_sample_dir();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    let state = state_from_dir(&target);
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    let tree = rt.state.tree.clone().unwrap();
+    let root = tree.root;
+    let top_file = tree.find("top.txt").unwrap();
+    let top_path = tree.path(top_file);
+    let disk_path = target.join("top.txt");
+    assert!(disk_path.exists());
+
+    // Mount the root loose-files group files and highlight top.txt.
+    rt.click(&format!("files-exp-{root}"));
+    pump(&mut rt, 2);
+    rt.click(&format!("row-f-{top_file}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.selected, top_file);
+
+    // Delete opens the recycle-bin confirmation citing the full path; Cancel keeps the file.
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::NONE,
+    });
+    pump(&mut rt, 2);
+    let c = rt
+        .state
+        .confirm_delete
+        .clone()
+        .expect("Delete confirmation");
+    assert!(!c.permanent);
+    assert_eq!(c.path, top_path);
+    assert!(has_key(&rt, "delete-dialog"));
+    assert!(has_key(&rt, "delete-path"));
+    assert!(has_key(&rt, "delete-cancel"));
+    assert!(has_key(&rt, "delete-confirm"));
+    rt.click("delete-cancel");
+    pump(&mut rt, 2);
+    assert!(rt.state.confirm_delete.is_none());
+    assert!(!has_key(&rt, "delete-dialog"));
+    assert!(disk_path.exists());
+
+    // Shift+Delete asks for a permanent-delete confirmation; Escape dismisses it.
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::SHIFT,
+    });
+    pump(&mut rt, 2);
+    let c = rt
+        .state
+        .confirm_delete
+        .clone()
+        .expect("permanent confirmation");
+    assert!(c.permanent);
+    assert_eq!(c.path, top_path);
+    key(&mut rt, Key::Escape);
+    pump(&mut rt, 2);
+    assert!(rt.state.confirm_delete.is_none());
+    assert!(disk_path.exists());
+
+    // Confirm permanent delete: the file is removed and the view rescans.
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::SHIFT,
+    });
+    pump(&mut rt, 2);
+    rt.click("delete-confirm");
+    pump(&mut rt, 8);
+    settle_map(&mut rt);
+    assert!(
+        !disk_path.exists(),
+        "confirmed permanent delete removes file"
+    );
+    assert!(rt.state.confirm_delete.is_none());
+    assert!(
+        rt.state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.0.starts_with("Deleted:"))
+    );
+    let tree2 = rt.state.tree.clone().unwrap();
+    assert!(tree2.find("top.txt").is_none(), "rescan reflects deletion");
+}
+
+/// Release-mode UI timing harness on the real `/usr` tree:
+/// `cargo test --release -p saffron -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn release_perf_on_usr() {
+    if !Path::new("/usr").is_dir() {
+        return;
+    }
+    let mut state = State::new(PathBuf::from("/usr"), true);
+    state.sync_scan();
+    assert!(state.tree.is_some());
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+    pump(&mut rt, 5);
+    let st = &rt.state;
+    let scan_ms = st.scan_elapsed_ms;
+    let layout_ms = st.map_layout_ms;
+    let raster_ms = st.map_raster_ms;
+    let tiles = st.tiles.len();
+    let labels = st.labels.len();
+    let rows = st.rows.len();
+    let map_rect = rt.presented("treemap").expect("treemap").0;
+
+    // Hover across leaf tiles: pointer move -> state change -> view commit -> layout -> paint.
+    let eligible: Vec<usize> = rt
+        .state
+        .tiles
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.rect.w > 2.0 && t.rect.h > 2.0)
+        .map(|(i, _)| i)
+        .collect();
+    let stride = (eligible.len() / 40).max(1);
+    let targets: Vec<usize> = eligible.iter().copied().step_by(stride).take(40).collect();
+    let mut times = Vec::new();
+    for idx in targets {
+        let r = rt.state.tiles[idx].rect;
+        let x = map_rect[0] + (r.x + r.w * 0.5) as f32;
+        let y = map_rect[1] + (r.y + r.h * 0.5) as f32;
+        rt.pointer_move(x, y);
+        let t0 = Instant::now();
+        rt.frame(DT);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    let p50 = times[times.len() / 2];
+    let p95 = times[(times.len() * 95 / 100).min(times.len() - 1)];
+    let max = *times.last().unwrap_or(&0.0);
+
+    // Typical non-hover interaction frames: sort click and selection.
+    let mut click_times = Vec::new();
+    for k in [
+        "sort-name",
+        "sort-size",
+        "basis-allocated",
+        "basis-logical",
+        "depth-1",
+        "depth-all",
+    ] {
+        let t0 = Instant::now();
+        rt.click(k);
+        rt.frame(DT);
+        click_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    click_times.sort_by(f64::total_cmp);
+
+    // Paint build of the whole window at 2x (no rasterization to file).
+    let mut paint = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let p = rt
+            .paint_rect_at_scale([0.0, 0.0, WIN_W, WIN_H], 2.0)
+            .expect("paint");
+        std::hint::black_box(p.instances.len());
+        paint.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    paint.sort_by(f64::total_cmp);
+    let elements = rt.elements().len();
+    println!(
+        "ui release perf (/usr): scan {:.1} ms; map layout {:.1} ms, raster {:.1} ms; tiles {}; labels {}; rows {}; elements {}",
+        scan_ms, layout_ms, raster_ms, tiles, labels, rows, elements
+    );
+    println!(
+        "ui release perf: hover frame p50 {:.2} ms p95 {:.2} ms max {:.2} ms ({} updates); click frames p50 {:.2} ms max {:.2} ms; full paint@2x p50 {:.2} ms",
+        p50,
+        p95,
+        max,
+        times.len(),
+        click_times[click_times.len() / 2],
+        click_times.last().copied().unwrap_or(0.0),
+        paint[paint.len() / 2]
+    );
+}

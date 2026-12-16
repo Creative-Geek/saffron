@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.99.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry, git checkouts and release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-target-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-target-
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release --locked -p saffron-engine
+          cargo build --release --locked -p saffron --features tooling
+
+      - name: Engine tests (release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --release --locked -p saffron-engine -- --test-threads=1
+
+      - name: Headless snapshot smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p smoke/scan/sub
+          printf 'hello' > smoke/scan/a.txt
+          printf 'world' > smoke/scan/sub/b.bin
+          BIN=./target/release/saffron
+          if [ "${{ runner.os }}" = "Windows" ]; then BIN="${BIN}.exe"; fi
+          "$BIN" smoke/scan --method walk --snap smoke/out.png --scale 1 --settle
+          "$BIN" smoke/scan --method walk --tree smoke/tree.json --scene folder --scale 1
+          test -s smoke/out.png
+          test -s smoke/tree.json
+          ls -lh smoke/out.png smoke/tree.json
+
+      - name: Upload artifacts (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: saffron-linux-x86_64
+          path: |
+            target/release/saffron
+            target/release/saffron-engine
+          if-no-files-found: error
+
+      - name: Upload artifacts (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: saffron-windows-x86_64
+          path: |
+            target/release/saffron.exe
+            target/release/saffron-engine.exe
+          if-no-files-found: error
