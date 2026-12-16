@@ -15,6 +15,7 @@ use saffron_engine::{
 };
 
 use crate::drives::{self, DiskInfo, DriveEntry};
+use crate::update::{self, ReleaseInfo, UpdateStatus};
 use crate::util::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,22 @@ pub enum RowKind {
     Dir,
     FilesGroup,
     File,
+}
+
+/// Which table fills the upper-left pane: the folder tree or a flat list of every file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Tree,
+    Files,
+}
+
+/// Sort columns available in the flat File View.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSort {
+    Name,
+    Size,
+    Allocated,
+    Modified,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -292,6 +309,23 @@ pub struct State {
     pub search_cancel: Option<CancelToken>,
     pub now: f64,
     pub generation: u64,
+
+    // flat File View
+    pub view_mode: ViewMode,
+    pub file_sort: FileSort,
+    pub file_sort_desc: bool,
+    pub all_files: Vec<u32>,
+    pub file_rows: Vec<u32>,
+    pub file_ready: bool,
+    pub file_collecting: bool,
+    pub file_rx: Option<mpsc::Receiver<(u64, Vec<u32>)>>,
+    pub file_filter: String,
+    pub file_cursor: Option<usize>,
+
+    // check for updates
+    pub update_status: UpdateStatus,
+    pub update_dialog_open: bool,
+    pub update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
 }
 
 impl State {
@@ -395,6 +429,19 @@ impl State {
             search_cancel: None,
             now: 0.0,
             generation: 0,
+            view_mode: ViewMode::Tree,
+            file_sort: FileSort::Size,
+            file_sort_desc: true,
+            all_files: Vec::new(),
+            file_rows: Vec::new(),
+            file_ready: false,
+            file_collecting: false,
+            file_rx: None,
+            file_filter: String::new(),
+            file_cursor: None,
+            update_status: UpdateStatus::Idle,
+            update_dialog_open: false,
+            update_rx: None,
         }
     }
 
@@ -430,6 +477,67 @@ impl State {
 
     pub fn toggle_picker(&mut self) {
         self.picker_open = !self.picker_open;
+    }
+
+    // ── check for updates ─────────────────────────────────────────────────────────────
+
+    /// Open the Check for Updates dialog; starts a background check if idle or after an error.
+    pub fn open_update_dialog(&mut self) {
+        self.update_dialog_open = true;
+        self.picker_open = false;
+        self.context_menu = None;
+        if matches!(
+            self.update_status,
+            UpdateStatus::Idle | UpdateStatus::Error(_)
+        ) {
+            self.start_update_check();
+        }
+    }
+
+    pub fn close_update_dialog(&mut self) {
+        self.update_dialog_open = false;
+    }
+
+    /// Query GitHub Releases for the latest stable release on a worker thread. Headless runs
+    /// (tests/snapshots) never touch the network; tests inject results via
+    /// [`State::apply_update_result`].
+    pub fn start_update_check(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        if self.headless_sync {
+            return;
+        }
+        let waker = self.waker.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = update::fetch_latest();
+            let _ = tx.send(res);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Apply a completed update check (worker result or injected test result).
+    pub fn apply_update_result(&mut self, result: Result<ReleaseInfo, String>) {
+        self.update_status = match result {
+            Ok(info) => update::status_for_release(info, update::CURRENT_VERSION),
+            Err(e) => UpdateStatus::Error(e),
+        };
+    }
+
+    /// Open the release page (or the releases list) in the default browser.
+    pub fn open_update_page(&mut self) {
+        let url = match &self.update_status {
+            UpdateStatus::Available { url, .. } if !url.is_empty() => url.clone(),
+            _ => update::RELEASES_URL.to_string(),
+        };
+        if !crate::actions::open_with_default(&url) {
+            self.toast = Some((format!("Could not open browser for {url}"), self.now + 4.0));
+        }
     }
 
     pub fn select_drive(&mut self, idx: usize) {
@@ -803,6 +911,16 @@ impl State {
             c.cancel();
         }
         self.last_query = self.search.text.trim().to_string();
+        self.view_mode = ViewMode::Tree;
+        self.file_sort = FileSort::Size;
+        self.file_sort_desc = true;
+        self.all_files.clear();
+        self.file_rows.clear();
+        self.file_ready = false;
+        self.file_collecting = false;
+        self.file_rx = None;
+        self.file_filter.clear();
+        self.file_cursor = None;
         self.rebuild_rows();
         if let Some(path) = pending
             && let Some(id) = tree.find(&path)
@@ -939,12 +1057,46 @@ impl State {
             }
         }
 
-        // Search debounce + results.
+        // Flat File View: wait for the background file collection before applying filters.
+        if let Some(rx) = self.file_rx.take() {
+            match rx.try_recv() {
+                Ok((generation, files)) => {
+                    if generation == self.generation {
+                        self.all_files = files;
+                        self.file_ready = true;
+                        self.file_collecting = false;
+                        if self.view_mode == ViewMode::Files {
+                            self.refilter_files();
+                        }
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.file_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.file_collecting = false;
+                    changed = true;
+                }
+            }
+        }
+
+        // Search debounce + results (tree search) or File View filtering.
+        let files_mode = self.view_mode == ViewMode::Files;
         let q = self.search.text.trim().to_string();
         if q != self.last_query {
             self.last_query = q.clone();
             self.search_results = None;
-            if q.chars().count() < SEARCH_MIN_LEN {
+            if files_mode {
+                self.search_open = false;
+                self.search_pending = false;
+                if let Some(c) = &self.search_cancel {
+                    c.cancel();
+                }
+                if self.file_ready {
+                    self.search_due = Some(now + SEARCH_DEBOUNCE);
+                }
+            } else if q.chars().count() < SEARCH_MIN_LEN {
                 self.search_open = false;
                 self.search_pending = false;
                 self.search_due = None;
@@ -962,7 +1114,10 @@ impl State {
             if now >= due {
                 self.search_due = None;
                 let q = self.search.text.trim().to_string();
-                if q.chars().count() >= SEARCH_MIN_LEN {
+                if self.view_mode == ViewMode::Files {
+                    self.refilter_files();
+                    changed = true;
+                } else if q.chars().count() >= SEARCH_MIN_LEN {
                     self.start_search_now(q);
                     changed = true;
                 }
@@ -990,6 +1145,25 @@ impl State {
             }
         }
 
+        // Check for Updates worker result.
+        if let Some(rx) = self.update_rx.take() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.apply_update_result(res);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.update_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.apply_update_result(Err(
+                        "The update check stopped unexpectedly. Try again.".into(),
+                    ));
+                    changed = true;
+                }
+            }
+        }
+
         // Treemap rebuild (size changes are also handled directly in on_layout).
         if self.map_dirty
             && !self.dragging_split
@@ -1006,6 +1180,11 @@ impl State {
     pub fn search_submit(&mut self) {
         self.last_query = self.search.text.trim().to_string();
         self.search_due = None;
+        if self.view_mode == ViewMode::Files {
+            self.search_open = false;
+            self.refilter_files();
+            return;
+        }
         let q = self.last_query.clone();
         if q.chars().count() >= SEARCH_MIN_LEN {
             self.start_search_now(q);
@@ -1082,6 +1261,217 @@ impl State {
         if let Some(c) = &self.search_cancel {
             c.cancel();
         }
+    }
+
+    // ── flat File View ──────────────────────────────────────────────────────────────────
+
+    /// Switch between the folder tree and the flat File View. Entering File View collects
+    /// every file once (on a worker thread in the window) and applies the current filter.
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        self.context_menu = None;
+        self.search_open = false;
+        self.search_pending = false;
+        self.search_due = None;
+        if let Some(c) = &self.search_cancel {
+            c.cancel();
+        }
+        match mode {
+            ViewMode::Tree => {
+                self.last_query = self.search.text.trim().to_string();
+                self.file_cursor = None;
+                self.sync_cursor();
+            }
+            ViewMode::Files => {
+                self.ensure_files();
+                self.refilter_files();
+            }
+        }
+    }
+
+    fn ensure_files(&mut self) {
+        if self.file_ready || self.file_collecting {
+            return;
+        }
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        if self.headless_sync {
+            self.all_files = collect_file_ids(&tree);
+            self.file_ready = true;
+            self.file_collecting = false;
+            return;
+        }
+        let waker = self.waker.clone();
+        let generation = self.generation;
+        let (tx, rx) = mpsc::channel();
+        self.file_rx = Some(rx);
+        self.file_collecting = true;
+        self.file_rows.clear();
+        self.file_ready = false;
+        std::thread::spawn(move || {
+            let files = collect_file_ids(&tree);
+            let _ = tx.send((generation, files));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Rebuild `file_rows` from the cached file list using the current search/filter text
+    /// and File View sort order.
+    pub fn refilter_files(&mut self) {
+        let Some(tree) = self.tree.clone() else {
+            self.file_rows.clear();
+            self.file_filter.clear();
+            self.file_cursor = None;
+            return;
+        };
+        self.ensure_files();
+        let query = self.search.text.trim().to_string();
+        self.file_filter = query.clone();
+        if !self.file_ready {
+            self.file_rows.clear();
+            self.file_cursor = None;
+            return;
+        }
+        let mut rows: Vec<u32> = if query.is_empty() {
+            self.all_files.clone()
+        } else if query.is_ascii() {
+            let needle = query.as_bytes();
+            self.all_files
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let n = tree.node(id);
+                    if contains_ascii_ci(n.name.as_bytes(), needle) {
+                        return true;
+                    }
+                    let parent = n.parent;
+                    if parent != NONE {
+                        contains_ascii_ci(tree.path(parent).as_bytes(), needle)
+                    } else {
+                        false
+                    }
+                })
+                .collect()
+        } else {
+            let needle = query.to_lowercase();
+            self.all_files
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let n = tree.node(id);
+                    if n.name.to_lowercase().contains(&needle) {
+                        return true;
+                    }
+                    let parent = n.parent;
+                    if parent != NONE {
+                        tree.path(parent).to_lowercase().contains(&needle)
+                    } else {
+                        false
+                    }
+                })
+                .collect()
+        };
+        self.sort_file_rows(&tree, &mut rows);
+        self.file_rows = rows;
+        self.sync_file_cursor();
+        self.last_query = query;
+    }
+
+    pub fn set_file_sort(&mut self, key: FileSort) {
+        if self.file_sort == key {
+            self.file_sort_desc = !self.file_sort_desc;
+        } else {
+            self.file_sort = key;
+            self.file_sort_desc = key != FileSort::Name;
+        }
+        if let Some(tree) = self.tree.clone()
+            && self.file_ready
+        {
+            let mut rows = std::mem::take(&mut self.file_rows);
+            self.sort_file_rows(&tree, &mut rows);
+            self.file_rows = rows;
+            self.sync_file_cursor();
+        }
+    }
+
+    fn sort_file_rows(&self, tree: &Tree, rows: &mut [u32]) {
+        let key = self.file_sort;
+        let desc = self.file_sort_desc;
+        rows.sort_unstable_by(|&a, &b| {
+            let na = tree.node(a);
+            let nb = tree.node(b);
+            let ord = match key {
+                FileSort::Name => na.name.cmp(&nb.name),
+                FileSort::Size => na.size.cmp(&nb.size),
+                FileSort::Allocated => na.allocated.cmp(&nb.allocated),
+                FileSort::Modified => na.modified.cmp(&nb.modified),
+            };
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| na.name.cmp(&nb.name))
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
+    pub fn sync_file_cursor(&mut self) {
+        self.file_cursor = if self.selected_group {
+            None
+        } else {
+            self.file_rows.iter().position(|&id| id == self.selected)
+        };
+    }
+
+    pub fn select_file_row(&mut self, id: u32) {
+        self.selected = id;
+        self.selected_group = false;
+        if let Some(tree) = &self.tree {
+            let n = tree.node(id);
+            if n.parent != NONE {
+                self.cur_folder = n.parent;
+            }
+        }
+        self.sel_tile = self.tile_for_node(id);
+        self.sync_file_cursor();
+        let folder = self.cur_folder;
+        self.schedule_extensions(folder);
+    }
+
+    /// Single click on a flat File View row: highlight that file only.
+    pub fn select_file_list(&mut self, id: u32, tx: &mut rune::Tx) {
+        self.select_file_row(id);
+        tx.scroll_into_view(format!("frow-{id}"));
+    }
+
+    fn move_file_cursor(&mut self, delta: i32, tx: &mut rune::Tx) -> bool {
+        if self.file_rows.is_empty() {
+            return false;
+        }
+        let pos = if self.selected_group {
+            None
+        } else {
+            self.file_rows.iter().position(|&id| id == self.selected)
+        };
+        let next = match pos {
+            Some(i) => {
+                let n = i as i32 + delta;
+                if n < 0 || n >= self.file_rows.len() as i32 {
+                    return false;
+                }
+                n as usize
+            }
+            None if delta > 0 => 0,
+            None => self.file_rows.len() - 1,
+        };
+        let id = self.file_rows[next];
+        self.file_cursor = Some(next);
+        self.select_file_row(id);
+        tx.scroll_into_view(format!("frow-{id}"));
+        true
     }
 
     // ── tree rows ───────────────────────────────────────────────────────────────────────
@@ -1215,6 +1605,8 @@ impl State {
         let Some(tree) = self.tree.clone() else {
             return;
         };
+        self.view_mode = ViewMode::Tree;
+        self.file_cursor = None;
         let node = tree.node(id);
         if id != tree.root {
             for a in tree.ancestors(id) {
@@ -1312,6 +1704,9 @@ impl State {
 
     /// Move the keyboard cursor to the next/previous row (folders, groups and files).
     pub fn move_cursor(&mut self, delta: i32, tx: &mut rune::Tx) -> bool {
+        if self.view_mode == ViewMode::Files {
+            return self.move_file_cursor(delta, tx);
+        }
         if self.rows.is_empty() {
             return false;
         }
@@ -1336,6 +1731,13 @@ impl State {
     }
 
     pub fn go_up(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.view_mode == ViewMode::Files {
+            self.set_view_mode(ViewMode::Tree);
+            if let Some(key) = self.selected_row_key() {
+                tx.scroll_into_view(key);
+            }
+            return true;
+        }
         let Some(tree) = self.tree.clone() else {
             return false;
         };
@@ -1352,6 +1754,13 @@ impl State {
     /// first; if already collapsed (or a file is highlighted), highlight its parent folder
     /// row; another Left collapses that folder, and so on.
     pub fn navigate_left(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.view_mode == ViewMode::Files {
+            self.set_view_mode(ViewMode::Tree);
+            if let Some(key) = self.selected_row_key() {
+                tx.scroll_into_view(key);
+            }
+            return true;
+        }
         if self.selected_group {
             if self.files_open.remove(&self.selected) {
                 self.rebuild_rows();
@@ -1420,6 +1829,17 @@ impl State {
     /// Right arrow: expand the highlighted folder (or loose-files group); if already open, move
     /// into its first child. Mirrors Left/Backspace leaving the folder.
     pub fn expand_selected(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.view_mode == ViewMode::Files {
+            let Some(tree) = &self.tree else {
+                return false;
+            };
+            let id = self.selected;
+            if id == tree.root || tree.node(id).is_dir || self.selected_group {
+                return false;
+            }
+            self.reveal_node(id, tx);
+            return true;
+        }
         let Some(r) = self.cursor_row() else {
             return false;
         };
@@ -1474,6 +1894,17 @@ impl State {
     }
 
     pub fn activate_cursor(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.view_mode == ViewMode::Files {
+            let Some(tree) = &self.tree else {
+                return false;
+            };
+            let id = self.selected;
+            if id == tree.root || tree.node(id).is_dir || self.selected_group {
+                return false;
+            }
+            self.reveal_node(id, tx);
+            return true;
+        }
         let Some(r) = self.cursor_row() else {
             return false;
         };
@@ -1598,10 +2029,15 @@ impl State {
         if self.selected_group {
             return false;
         }
+        self.request_delete_node(self.selected, permanent)
+    }
+
+    /// Ask for confirmation before deleting a specific node (tree selection, File View
+    /// selection, or the node a context menu was opened for).
+    pub fn request_delete_node(&mut self, node: u32, permanent: bool) -> bool {
         let Some(tree) = self.tree.clone() else {
             return false;
         };
-        let node = self.selected;
         if node == tree.root {
             self.toast = Some(("Cannot delete the scan root".into(), self.now + 2.5));
             return false;
@@ -1928,6 +2364,33 @@ impl State {
         }
         parts.join("  ·  ")
     }
+}
+
+fn collect_file_ids(tree: &Tree) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root];
+    while let Some(id) = stack.pop() {
+        if tree.node(id).is_dir {
+            for c in tree.children(id) {
+                stack.push(c);
+            }
+        } else {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
 /// Execute any scan source. Multiple folders are scanned one after another (the shared cancel

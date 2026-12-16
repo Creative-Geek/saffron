@@ -63,6 +63,13 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --release --locked -p saffron-engine -- --test-threads=1
 
+      - name: App tests (release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --release --locked -p saffron --features tooling -- --test-threads=1
+
       - name: Headless snapshot smoke test
         shell: bash
         run: |

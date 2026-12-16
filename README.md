@@ -10,9 +10,13 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ![Saffron Ready-to-Scan start screen: persistent Select/Scan bar, capacity panel and scan-source options (no Path box)](screenshots/start.png)
 
-![Tree view with loose-files group, extensions panel and full-width treemap](screenshots/folder.png)
+![Tree View with loose-files group, View tabs, extensions panel and full-width treemap](screenshots/folder.png)
+
+![Flat File View listing every file across the scan, sortable by name, size, allocated or modified](screenshots/file-view.png)
 
 ![Loose files grouped under a folder, with direct-only totals, shown inline with file-type icons](screenshots/files.png)
+
+![Check for Updates dialog showing Saffron v1.0.0 is up to date with the latest GitHub release](screenshots/updates.png)
 
 ![Explorer-style context menu over the treemap](screenshots/context.png)
 
@@ -29,6 +33,7 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 - **Windows: automatic elevation** — Saffron always tries to elevate via the UAC prompt on launch (`ShellExecuteW("runas")`, preserving arguments). If UAC is granted the elevated instance takes over; if declined or unavailable, Saffron keeps running unelevated and falls back to directory walking. Headless/tooling runs never prompt.
 - **No console window on Windows** — the Windows app is built as a GUI-subsystem executable (the optional `saffron-engine` CLI remains console-based).
 - **Dense virtualized tree** — sortable columns (`Name`, `% of Parent`, `Size`, `Allocated`, `Items`, `Files`, `Folders`, `Modified`, `Attr`), folder/file/drive icons, tree guide lines, expander boxes and `% of Parent` meter bars. Every child row is available (no 5000-row cap); only the visible rows are mounted.
+- **Flat File View** — switch between **Tree View** and **File View** above the table. File View lists every file in the scan (collected on a worker thread), sortable by `Name`, `Size`, `Allocated` or `Modified`, with columns for name, folder path, extension, size, allocated, `% of Scan`, modified time and attributes. Type in the search box to filter files by name or folder path; click a row to highlight it, double-click or press Enter to reveal it in the Tree View, or right-click/Delete to act on it. Arrow keys move through the filtered list; Left/Backspace returns to the Tree View.
 - **Loose-files groups** — each expanded folder with direct files shows an expandable `[N Files in <path>]` group first, before subfolders. The group row's Size, Allocated, Items, Files and Folders columns total only the direct loose files (never subfolders); expand it to see each file with its icon, sizes, `% of Parent`, and modified time.
 - **Explorer-like interaction with expand/collapse animation** — single click highlights only; double-click, the expander box, Enter, or **Right arrow** expands/enters rows with a fade/slide transition; collapsing fades rows out while following rows glide into place. **Left arrow** collapses the highlighted expanded folder or files group first, then highlights the parent, then collapses that, and so on; **Backspace** jumps up to the parent folder.
 - **Hidden files and folders** — Unix dot-files/dot-folders are included in scans and Windows uses the real Hidden attribute; hidden rows stay visible with dimmed icon/name and `H` in `Attr`.
@@ -40,15 +45,18 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 - **Delete with confirmation (Delete / Shift+Delete)** — **Delete** asks to move the highlighted file/folder to the Recycle Bin (Windows) or Trash (Linux/BSD freedesktop trash, macOS), citing the full path; **Shift+Delete** asks to delete permanently with a "cannot be undone" warning. Cancel/Escape does nothing. Symlinks are moved/deleted as links; the scan root cannot be deleted.
 - **Context menu** — right-click a tree row or treemap tile for Open / Open in File Explorer, Open file location, Copy path, Copy name, Properties, and Delete.
 - **CSV export** — export the current scan tree to a CSV file (RFC 4180, full paths and sizes) from the header toolbar.
+- **Check for Updates** — the **Updates** button in the header (available on the start screen and results) opens a dialog that asks the public GitHub Releases API for the latest stable release, reports whether **Saffron v1.0.0** is up to date, and gives a one-click **Open Release Page** button when a newer version exists. Version-check failures and rate limits are shown with Retry and Releases Page actions. The check runs on a worker thread and never blocks scanning. You can also run `saffron --check-updates` (prints the result) or `saffron --version`.
 - **Search, copy and navigation** — clipboard copy for paths/names with a footer notice; breadcrumb navigation; keyboard navigation.
 - **Brand** — warm ivory folder + amber treemap mark on a charcoal tile; the brand kit (SVG, PNG sizes, Windows ICO, logo/wordmark, palette) lives in [`branding/`](branding/).
 
 ## Download
 
-Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases):
+**Saffron v1.0.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
 
 - Windows: `saffron-windows-x86_64.exe` (app), `saffron-engine-windows-x86_64.exe` (optional CLI)
 - Linux: `saffron-linux-x86_64` (app), `saffron-engine-linux-x86_64` (optional CLI)
+
+Saffron also has a built-in **Updates** button (header) and `--check-updates` / `--version` command-line helpers.
 
 The builds are unsigned; Windows SmartScreen may warn on first run. On Linux, `chmod +x saffron-linux-x86_64`.
 
@@ -63,6 +71,10 @@ cargo run --release -p saffron
 # Scan a folder/drive directly from the command line
 cargo run --release -p saffron -- /path/to/scan
 cargo run --release -p saffron -- --method walk /path/to/scan
+
+# Version / update helpers
+cargo run --release -p saffron -- --version
+cargo run --release -p saffron -- --check-updates
 
 # Optional UI scan-engine CLI
 cargo run --release -p saffron-engine -- scan /path/to/scan
@@ -84,14 +96,14 @@ target/debug/saffron /usr --tree out.json --scene folder
 target/debug/saffron --list-scenes
 ```
 
-Scenes include `start`, `start-picker`, `folder`, `file`, `files`, `hover`, `search`, `scanning`, `types-hidden`, `context`, `properties`, `delete`, `root`.
+Scenes include `start`, `start-picker`, `folder`, `file`, `file-view`, `files`, `hover`, `search`, `scanning`, `types-hidden`, `context`, `properties`, `delete`, `updates`, `update-available`, `root`.
 
 ## How it works
 
-- `app/` — Saffron's Rune desktop UI (start screen, virtualized tree, cached treemap, extensions, search, properties, dialogs, Windows elevation).
+- `app/` — Saffron's Rune desktop UI (start screen, virtualized tree, Flat File View, cached treemap, extensions, search, properties, dialogs, Check for Updates, Windows elevation).
 - `crates/engine/` — `saffron-engine`: UI-agnostic Rust scan engine (arena tree, Linux/portable walkers, raw NTFS MFT + image reader, hardlink/sparse/compressed accounting, queries, search, extensions, treemap layout/rasterizer, CSV import/export) and CLI.
 
-Scanning and analysis are fully local/in-process. Saffron does not phone home or upload file data.
+Scanning and analysis are fully local/in-process. Saffron does not phone home or upload file data. The only network request is **Check for Updates**, which contacts the public GitHub Releases API only when you click **Updates** or run `saffron --check-updates`.
 
 ## Platform notes
 

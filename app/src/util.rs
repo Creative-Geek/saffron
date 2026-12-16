@@ -116,6 +116,7 @@ pub const DANGER: Color = Color {
 /// Product name and tagline from the brand kit (`branding/brand.md`).
 pub const APP_NAME: &str = "Saffron";
 pub const APP_TAGLINE: &str = "See what's eating your disk.";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// User-facing name for the OS trash/recycle bin.
 pub fn trash_label() -> &'static str {

@@ -1,6 +1,6 @@
 [package]
 name = "saffron-engine"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "UI-agnostic disk usage scan engine: arena tree, fast directory walkers, NTFS MFT reader, queries, treemap layout"
 license = "MIT"

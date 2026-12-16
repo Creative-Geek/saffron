@@ -188,6 +188,18 @@ pub static SAVE: Icon = Icon {
     body: r##"<path d="M8 2.8v7.4M5 7.4l3 3 3-3M2.8 11.8v1.2c0 .5.4.9.9.9h8.6c.5 0 .9-.4.9-.9v-1.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"##,
 };
 
+pub static UPDATE: Icon = Icon {
+    name: "update",
+    view: 16.0,
+    body: r##"<path d="M13.2 8.2a5.2 5.2 0 1 1-1.6-4.1" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M12.1 1.8v3.2H8.9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 5.7v4.9M6 8.8l2 1.9 2-1.9" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
+
+pub static CHECK: Icon = Icon {
+    name: "check",
+    view: 16.0,
+    body: r##"<path d="M3.2 8.4l3 3 6.6-6.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
+
 pub static CHEVRON_RIGHT: Icon = Icon {
     name: "chevron-right",
     view: 16.0,

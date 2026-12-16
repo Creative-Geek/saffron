@@ -1,6 +1,7 @@
 //! saffron — native Rune UI on the saffron-engine scan engine.
 //!
 //! Run: `saffron [path]` (defaults to the current directory).
+//! CLI helpers: `saffron --version`; `saffron --check-updates` (prints the latest GitHub release).
 //! Headless checks (Rune debug tooling):
 //!   saffron /usr --snap out.png --scale 2 --settle
 //!   saffron /usr --snap out-folder.png --scale 2 --scene folder --settle
@@ -20,6 +21,7 @@ mod remove;
 mod state;
 #[cfg(test)]
 mod tests;
+mod update;
 mod util;
 mod view;
 
@@ -114,6 +116,10 @@ fn poll(s: &mut State, t: f64, _tx: &mut Tx) -> bool {
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
+        if s.update_dialog_open {
+            s.close_update_dialog();
+            return true;
+        }
         if s.confirm_delete.is_some() {
             s.close_delete_confirm();
             return true;
@@ -256,6 +262,13 @@ fn scene_files(s: &mut State) {
     s.rebuild_map_if_ready();
 }
 
+fn scene_file_view(s: &mut State) {
+    s.set_view_mode(state::ViewMode::Files);
+    if let Some(id) = s.file_rows.first().copied() {
+        s.select_file_row(id);
+    }
+}
+
 fn scene_start(s: &mut State) {
     s.return_to_start();
 }
@@ -273,7 +286,61 @@ fn scene_selected_root(s: &mut State) {
     s.rebuild_map_if_ready();
 }
 
+fn scene_updates(s: &mut State) {
+    s.update_dialog_open = true;
+    s.update_status = crate::update::UpdateStatus::UpToDate {
+        latest: "v1.0.0".into(),
+    };
+}
+
+fn scene_update_available(s: &mut State) {
+    s.update_dialog_open = true;
+    s.update_status = crate::update::UpdateStatus::Available {
+        latest: "v1.1.0".into(),
+        url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.1.0".into(),
+        name: "Saffron v1.1.0".into(),
+    };
+}
+
+/// Handle non-GUI helper flags before Rune starts a window.
+fn cli_early_exit() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!(
+            "Saffron {}",
+            update::version_display(update::CURRENT_VERSION)
+        );
+        return Some(0);
+    }
+    if args.iter().any(|a| a == "--check-updates") {
+        println!(
+            "Saffron {}",
+            update::version_display(update::CURRENT_VERSION)
+        );
+        match update::fetch_latest() {
+            Ok(info) => {
+                println!("Latest release: {} ({})", info.tag, info.url);
+                if update::is_newer(&info.tag, update::CURRENT_VERSION) {
+                    println!("A new version is available.");
+                } else {
+                    println!("Saffron is up to date.");
+                }
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("Update check failed: {e}");
+                Some(1)
+            }
+        }
+    } else {
+        None
+    }
+}
+
 fn main() {
+    if let Some(code) = cli_early_exit() {
+        std::process::exit(code);
+    }
     // Windows: always try to elevate at launch; if UAC is declined, keep running unelevated and
     // let the engine fall back from MFT to the directory walker. Headless tooling runs never
     // prompt. The elevated child carries `--elevated` so it never relaunches recursively.
@@ -308,6 +375,9 @@ fn app_spec() -> AppSpec<State> {
             ("context", scene_context),
             ("properties", scene_properties),
             ("delete", scene_delete),
+            ("updates", scene_updates),
+            ("update-available", scene_update_available),
+            ("file-view", scene_file_view),
             ("files", scene_files),
             ("root", scene_selected_root),
         ],

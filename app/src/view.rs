@@ -14,7 +14,10 @@ use saffron_engine::SortKey;
 use saffron_engine::treemap;
 
 use crate::icons;
-use crate::state::{Basis, DepthMode, MapLabel, RowKind, ScanSource, State, row_key};
+use crate::state::{
+    Basis, DepthMode, FileSort, MapLabel, RowKind, ScanSource, State, ViewMode, row_key,
+};
+use crate::update::{self, UpdateStatus};
 use crate::util::*;
 
 fn body_style() -> TextStyle {
@@ -127,6 +130,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(del) = delete_confirm_dialog(s) {
             root = root.child(del);
         }
+        if let Some(up) = update_dialog(s) {
+            root = root.child(up);
+        }
         return root;
     }
 
@@ -200,6 +206,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(del) = delete_confirm_dialog(s) {
         root = root.child(del);
+    }
+    if let Some(up) = update_dialog(s) {
+        root = root.child(up);
     }
     if s.scanning {
         root = root.child(scanning_overlay(s));
@@ -647,13 +656,29 @@ fn header(s: &State) -> El {
         .items_center()
         .fill(PANEL)
         .child(icon(&icons::BRAND, 20.0))
-        .child(text(APP_NAME).font(title_style()).color(TEXT));
+        .child(text(APP_NAME).font(title_style()).color(TEXT))
+        .child(
+            text(format!("v{APP_VERSION}"))
+                .font(small_style())
+                .color(DIM2),
+        );
     if s.tree.is_some() {
         let meta = s.meta_text();
         let search = text_input(&s.search, type_::BODY)
             .key("search")
-            .label("Search this scan")
-            .placeholder("Search this scan  ( / )", DIM)
+            .label(if s.view_mode == ViewMode::Files {
+                "Filter files by name or path"
+            } else {
+                "Search this scan"
+            })
+            .placeholder(
+                if s.view_mode == ViewMode::Files {
+                    "Filter files by name or path  ( / )"
+                } else {
+                    "Search this scan  ( / )"
+                },
+                DIM,
+            )
             .color(TEXT)
             .align_y(Align::Center)
             .w(260.0)
@@ -682,6 +707,13 @@ fn header(s: &State) -> El {
                 });
             },
         );
+        let updates = icon_button(
+            "check-updates-btn",
+            &icons::UPDATE,
+            "Updates",
+            s.update_dialog_open,
+        )
+        .on_press(|s: &mut State| s.open_update_dialog());
         r = r
             .child(
                 text(meta)
@@ -693,16 +725,27 @@ fn header(s: &State) -> El {
             )
             .child(search)
             .child(types)
-            .child(export_csv);
+            .child(export_csv)
+            .child(updates);
     } else {
-        r = r.child(
-            text(APP_TAGLINE)
-                .font(small_style())
-                .color(DIM)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
+        r = r
+            .child(
+                text(APP_TAGLINE)
+                    .font(small_style())
+                    .color(DIM)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(
+                icon_button(
+                    "check-updates-btn",
+                    &icons::UPDATE,
+                    "Updates",
+                    s.update_dialog_open,
+                )
+                .on_press(|s: &mut State| s.open_update_dialog()),
+            );
     }
     r
 }
@@ -774,7 +817,103 @@ fn sort_header_cell(
         .on_press(move |s: &mut State| s.set_sort(key))
 }
 
+fn view_tabs(s: &State) -> El {
+    let tab = |key: &str, label: &str, active: bool, mode: ViewMode| -> El {
+        el().key(key)
+            .role("button")
+            .h(24.0)
+            .px(11.0)
+            .center()
+            .radius(3.0)
+            .fill(if active { PANEL3 } else { PANEL2 })
+            .border(1.0, if active { rgb(0x8c8c95) } else { BORDER })
+            .hover_fill(if active { rgb(0x4a4a54) } else { rgb(0x41414b) })
+            .child(
+                text(label)
+                    .font(if active { small_bold() } else { small_style() })
+                    .color(if active { Color::WHITE } else { DIM }),
+            )
+            .on_press(move |s: &mut State| s.set_view_mode(mode))
+    };
+    let summary = match &s.tree {
+        Some(tree) => {
+            let root = tree.node(tree.root);
+            let bytes = if s.basis == Basis::Allocated {
+                root.allocated
+            } else {
+                root.size
+            };
+            if s.view_mode == ViewMode::Files {
+                if s.file_ready && !s.file_filter.is_empty() {
+                    format!(
+                        "{} of {} files · {}",
+                        fmt_thousands(s.file_rows.len() as u64),
+                        fmt_thousands(root.files),
+                        fmt_bytes(bytes)
+                    )
+                } else if s.file_collecting {
+                    "collecting files…".to_string()
+                } else {
+                    format!("{} files · {}", fmt_thousands(root.files), fmt_bytes(bytes))
+                }
+            } else {
+                format!(
+                    "{} files · {} folders · {}",
+                    fmt_thousands(root.files),
+                    fmt_thousands(root.dirs),
+                    fmt_bytes(bytes)
+                )
+            }
+        }
+        None => String::new(),
+    };
+    row()
+        .key("view-tabs")
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(tab(
+            "view-tree-tab",
+            "Tree View",
+            s.view_mode == ViewMode::Tree,
+            ViewMode::Tree,
+        ))
+        .child(tab(
+            "view-files-tab",
+            "File View",
+            s.view_mode == ViewMode::Files,
+            ViewMode::Files,
+        ))
+        .child(el().w(1.0).h(15.0).ml(4.0).fill(DIVIDER))
+        .child(
+            text(summary)
+                .font(small_style())
+                .color(DIM)
+                .ml(4.0)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+}
+
 fn tree_pane(s: &State) -> El {
+    if s.view_mode == ViewMode::Files {
+        return col()
+            .key("tree-pane")
+            .grow(1.0)
+            .shrink()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .fill(PANEL)
+            .child(view_tabs(s))
+            .child(el().w_full().h(1.0).fill(DIVIDER))
+            .child(file_list(s));
+    }
+
     let head = row()
         .key("tree-head")
         .w_full()
@@ -874,9 +1013,297 @@ fn tree_pane(s: &State) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(PANEL)
+        .child(view_tabs(s))
+        .child(el().w_full().h(1.0).fill(DIVIDER))
         .child(head)
         .child(el().w_full().h(1.0).fill(DIVIDER))
         .child(viewport)
+}
+
+const FILE_NAME_W: f32 = 220.0;
+const FILE_EXT_W: f32 = 54.0;
+const FILE_PCT_W: f32 = 64.0;
+
+fn file_sort_header_cell(
+    s: &State,
+    header_key: &'static str,
+    key: FileSort,
+    width: f32,
+    label: &'static str,
+    align_end: bool,
+) -> El {
+    let active = s.file_sort == key;
+    let color = if active { TEXT } else { DIM };
+    let mut content = row().h_full().items_center().gap(3.0).w(width);
+    content = if align_end {
+        content.justify_end().px(6.0)
+    } else {
+        content.px(8.0)
+    };
+    content = content.child(text(label).font(small_bold()).color(color));
+    if active {
+        let arrow = if s.file_sort_desc {
+            &icons::CHEVRON_DOWN
+        } else {
+            &icons::CHEVRON_UP
+        };
+        content = content.child(icon(arrow, 10.0).color(color));
+    }
+    content
+        .key(header_key)
+        .on_press(move |s: &mut State| s.set_file_sort(key))
+}
+
+fn file_head(s: &State) -> El {
+    row()
+        .key("file-head")
+        .w_full()
+        .h(27.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(file_sort_header_cell(
+            s,
+            "fsort-name",
+            FileSort::Name,
+            FILE_NAME_W,
+            "Name",
+            false,
+        ))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .items_center()
+                .px(6.0)
+                .child(text("Folder").font(small_bold()).color(DIM)),
+        )
+        .child(
+            row()
+                .w(FILE_EXT_W)
+                .h_full()
+                .items_center()
+                .px(6.0)
+                .child(text("Ext").font(small_bold()).color(DIM)),
+        )
+        .child(file_sort_header_cell(
+            s,
+            "fsort-size",
+            FileSort::Size,
+            COL_SIZE,
+            "Size",
+            true,
+        ))
+        .child(file_sort_header_cell(
+            s,
+            "fsort-allocated",
+            FileSort::Allocated,
+            COL_ALLOC,
+            "Allocated",
+            true,
+        ))
+        .child(
+            row()
+                .w(FILE_PCT_W)
+                .h_full()
+                .items_center()
+                .justify_end()
+                .px(6.0)
+                .child(text("% of Scan").font(small_bold()).color(DIM)),
+        )
+        .child(file_sort_header_cell(
+            s,
+            "fsort-modified",
+            FileSort::Modified,
+            COL_MODIFIED,
+            "Modified",
+            true,
+        ))
+        .child(
+            row()
+                .w(COL_ATTR)
+                .h_full()
+                .items_center()
+                .justify_end()
+                .px(6.0)
+                .child(text("Attr").font(small_bold()).color(DIM)),
+        )
+}
+
+fn file_list(s: &State) -> El {
+    let rows = col()
+        .key("file-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            s.file_rows.len(),
+            ROW_H,
+            |s: &State, i| Cow::Owned(format!("frow-{}", s.file_rows[i])),
+            file_row,
+        );
+    let mut viewport = col()
+        .key("file-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if s.file_collecting {
+        viewport = viewport.child(
+            row()
+                .key("file-loading")
+                .w_full()
+                .h(84.0)
+                .center()
+                .child(text("Collecting files…").font(body_style()).color(DIM)),
+        );
+    } else if s.file_rows.is_empty() {
+        let msg = if s.file_filter.is_empty() {
+            "No files in this scan".to_string()
+        } else {
+            format!("No files match \"{}\"", s.file_filter)
+        };
+        viewport = viewport.child(
+            row()
+                .key("file-empty")
+                .w_full()
+                .h(84.0)
+                .center()
+                .child(text(msg).font(body_style()).color(DIM)),
+        );
+    }
+    viewport = viewport.child(rows);
+    col()
+        .key("file-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(file_head(s))
+        .child(el().w_full().h(1.0).fill(DIVIDER))
+        .child(viewport)
+}
+
+fn file_row(s: &State, i: usize) -> El {
+    let Some(tree) = &s.tree else {
+        return el().w_full().h(ROW_H);
+    };
+    let Some(&id) = s.file_rows.get(i) else {
+        return el().w_full().h(ROW_H);
+    };
+    let node = tree.node(id);
+    let selected = s.selected == id && !s.selected_group;
+    let hidden = crate::state::node_hidden(node);
+    let bg = if selected { SEL } else { PANEL };
+    let hover_bg = if selected { SEL } else { HOVER };
+    let primary = if selected {
+        Color::WHITE
+    } else if hidden {
+        DIM2
+    } else {
+        TEXT
+    };
+    let secondary = if selected { Color::WHITE } else { DIM };
+
+    let parent_path = if node.parent != saffron_engine::NONE {
+        tree.path(node.parent)
+    } else {
+        String::new()
+    };
+    let ext = node.extension().unwrap_or_default();
+    let ext_display = if ext.is_empty() {
+        "—".to_string()
+    } else {
+        ext
+    };
+    let root_size = tree.node(tree.root).size;
+    let share = if root_size > 0 {
+        node.size as f64 * 100.0 / root_size as f64
+    } else {
+        0.0
+    };
+    let pct = if share >= 0.05 {
+        format!("{share:.1}%")
+    } else {
+        String::new()
+    };
+    let attr = if hidden { "AH" } else { "A" };
+
+    let icon_el = icon(icons::file_icon(node.name.as_ref()), 16.0);
+    let icon_el = if hidden {
+        icon_el.opacity(if selected { 0.72 } else { 0.5 })
+    } else {
+        icon_el
+    };
+    let name_cell = row()
+        .w(FILE_NAME_W)
+        .h_full()
+        .items_center()
+        .shrink()
+        .pl(8.0)
+        .pr(6.0)
+        .gap(5.0)
+        .child(icon_el)
+        .child(
+            text(node.name.to_string())
+                .font(body_style())
+                .color(primary)
+                .shrink()
+                .truncate(),
+        );
+    let folder_cell = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .items_center()
+        .px(6.0)
+        .child(
+            text(parent_path)
+                .font(small_style())
+                .color(secondary)
+                .truncate(),
+        );
+    let ext_cell = row().w(FILE_EXT_W).h_full().items_center().px(6.0).child(
+        text(ext_display)
+            .font(small_style())
+            .color(secondary)
+            .truncate(),
+    );
+    let pct_cell = row()
+        .w(FILE_PCT_W)
+        .h_full()
+        .items_center()
+        .justify_end()
+        .px(6.0)
+        .child(text(pct).font(small_style()).color(secondary).truncate());
+
+    row()
+        .w_full()
+        .h(ROW_H)
+        .items_center()
+        .fill(bg)
+        .hover_fill(hover_bg)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.select_file_list(id, tx))
+        .on_double_press(move |s: &mut State, tx: &mut Tx| {
+            s.reveal_node(id, tx);
+        })
+        .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
+            s.open_context_menu(id, p.x, p.y)
+        })
+        .child(name_cell)
+        .child(folder_cell)
+        .child(ext_cell)
+        .child(num_cell(COL_SIZE, fmt_bytes(node.size), primary))
+        .child(num_cell(COL_ALLOC, fmt_bytes(node.allocated), secondary))
+        .child(pct_cell)
+        .child(num_cell(
+            COL_MODIFIED,
+            fmt_modified(node.modified),
+            secondary,
+        ))
+        .child(num_cell(COL_ATTR, attr.to_string(), secondary))
 }
 
 fn num_cell(width: f32, value: String, color: Color) -> El {
@@ -1698,6 +2125,9 @@ fn footer(s: &State) -> El {
 }
 
 fn search_popup(s: &State) -> Option<El> {
+    if s.view_mode == ViewMode::Files {
+        return None;
+    }
     let q = s.search.text.trim();
     if !s.search_open || q.chars().count() < SEARCH_MIN_LEN {
         return None;
@@ -1939,7 +2369,7 @@ fn context_menu(s: &State) -> Option<El> {
             &icons::TRASH,
             "Delete",
             move |s, _tx| {
-                if !s.request_delete(false) {
+                if !s.request_delete_node(id, false) {
                     s.close_context_menu();
                 }
             },
@@ -2201,6 +2631,217 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .child(divider())
         .child(body)
         .child(footer_row);
+
+    Some(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .child(backdrop)
+            .child(dialog),
+    )
+}
+
+fn update_dialog(s: &State) -> Option<El> {
+    if !s.update_dialog_open {
+        return None;
+    }
+    let current = update::version_display(update::CURRENT_VERSION);
+    let backdrop = el()
+        .key("update-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(black_alpha(0.5))
+        .on_press(|s: &mut State| s.close_update_dialog());
+
+    let header = row()
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(PANEL2)
+        .child(icon(&icons::UPDATE, 16.0).color(TEXT))
+        .child(
+            text("Check for Updates")
+                .font(bold_style())
+                .color(TEXT)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            el().key("update-x")
+                .role("button")
+                .size(26.0, 26.0)
+                .center()
+                .radius(3.0)
+                .hover_fill(HOVER)
+                .child(icon(&icons::CLOSE, 14.0).color(DIM))
+                .on_press(|s: &mut State| s.close_update_dialog()),
+        );
+
+    let mut body = col().key("update-body").w_full().padding(16.0).gap(8.0);
+    let mut footer = row().w_full().px(16.0).pb(14.0).gap(8.0).items_center();
+
+    match &s.update_status {
+        UpdateStatus::Idle | UpdateStatus::Checking => {
+            body = body
+                .child(
+                    text("Checking for updates…")
+                        .font(title_style())
+                        .color(TEXT),
+                )
+                .child(
+                    text("Contacting GitHub Releases for the latest stable version of Saffron.")
+                        .font(body_style())
+                        .color(DIM),
+                );
+            footer = footer.child(el().grow(1.0)).child(
+                button("update-close", "Close", false)
+                    .on_press(|s: &mut State| s.close_update_dialog()),
+            );
+        }
+        UpdateStatus::UpToDate { latest } => {
+            body = body
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .child(icon(&icons::CHECK, 24.0).color(rgb(0x76c47a)))
+                        .child(
+                            text(format!("Saffron {current} is up to date"))
+                                .font(title_style())
+                                .color(TEXT)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!(
+                        "Latest published release: {}.",
+                        update::version_display(latest)
+                    ))
+                    .font(body_style())
+                    .color(DIM),
+                );
+            footer = footer
+                .child(
+                    button("update-releases", "Releases Page", false)
+                        .on_press(|s: &mut State| s.open_update_page()),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    button("update-retry", "Check Again", false)
+                        .on_press(|s: &mut State| s.start_update_check()),
+                )
+                .child(
+                    button("update-close", "Close", true)
+                        .on_press(|s: &mut State| s.close_update_dialog()),
+                );
+        }
+        UpdateStatus::Available {
+            latest,
+            url: _,
+            name,
+        } => {
+            body = body
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .child(icon(&icons::UPDATE, 24.0).color(rgb(0xf0c04a)))
+                        .child(
+                            text(format!(
+                                "Saffron {} is available",
+                                update::version_display(latest)
+                            ))
+                            .font(title_style())
+                            .color(TEXT)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!(
+                        "You are running {current}. Open the release page to download the new build."
+                    ))
+                    .font(body_style())
+                    .color(TEXT),
+                );
+            if !name.is_empty() {
+                body = body.child(text(name.clone()).font(small_style()).color(DIM).truncate());
+            }
+            footer = footer
+                .child(
+                    button("update-close", "Later", false)
+                        .on_press(|s: &mut State| s.close_update_dialog()),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    button("update-retry", "Check Again", false)
+                        .on_press(|s: &mut State| s.start_update_check()),
+                )
+                .child(
+                    button("update-open", "Open Release Page", true)
+                        .on_press(|s: &mut State| s.open_update_page()),
+                );
+        }
+        UpdateStatus::Error(err) => {
+            body = body
+                .child(
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .child(icon(&icons::UPDATE, 24.0).color(DANGER))
+                        .child(
+                            text("Couldn't check for updates")
+                                .font(title_style())
+                                .color(TEXT)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                )
+                .child(text(err.clone()).font(body_style()).color(DIM))
+                .child(
+                    text(format!("Current version: {current}"))
+                        .font(small_style())
+                        .color(DIM2),
+                );
+            footer = footer
+                .child(
+                    button("update-close", "Close", false)
+                        .on_press(|s: &mut State| s.close_update_dialog()),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    button("update-error-releases", "Releases Page", false)
+                        .on_press(|s: &mut State| s.open_update_page()),
+                )
+                .child(
+                    button("update-error-retry", "Retry", true)
+                        .on_press(|s: &mut State| s.start_update_check()),
+                );
+        }
+    }
+
+    let dialog = col()
+        .key("update-dialog")
+        .w(500.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .radius(8.0)
+        .shadow(10.0, 24.0, black_alpha(0.6))
+        .on_press(|_: &mut State| {})
+        .child(header)
+        .child(divider())
+        .child(body)
+        .child(footer);
 
     Some(
         col()

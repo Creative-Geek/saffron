@@ -1,6 +1,6 @@
 [package]
 name = "saffron"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Saffron — fast disk usage explorer: native Rune UI and scan engine"
 license = "MIT"
@@ -17,6 +17,8 @@ tooling = ["rune/tooling"]
 [dependencies]
 rune = { workspace = true, features = ["native-file-dialog"] }
 saffron-engine = { workspace = true }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

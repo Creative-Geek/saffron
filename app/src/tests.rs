@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use saffron_engine::{CancelToken, Method, Node, ScanOptions, Tree};
 
-use crate::state::{Basis, DepthMode, RowKind, ScanSource, State};
+use crate::state::{Basis, DepthMode, FileSort, RowKind, ScanSource, State, ViewMode};
 use crate::util::*;
 use crate::{app_spec, view};
 
@@ -604,6 +604,26 @@ fn scanning_overlay_and_async_scan_lifecycle() {
     assert_eq!(tree2.node(rt.state.cur_folder).name.as_ref(), "Alpha");
     assert!(tree2.find("Alpha/sub/deep.bin").is_some());
 
+    // Flat File View on an async state collects files on a worker thread, then lists them.
+    rt.click("view-files-tab");
+    let mut files_loaded = false;
+    for _ in 0..600 {
+        rt.frame(DT);
+        if rt.state.file_ready && !rt.state.file_collecting {
+            files_loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(files_loaded, "async File View collection did not finish");
+    assert_eq!(rt.state.view_mode, ViewMode::Files);
+    assert_eq!(rt.state.file_rows.len(), 4);
+    assert!(has_key(&rt, "file-list"));
+    rt.click("view-tree-tab");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.view_mode, ViewMode::Tree);
+    assert!(has_key(&rt, "tree-head"));
+
     // Scanning overlay renders with progress and a Cancel button, blocking the view behind it.
     let mut overlay_state = State::new(target, true);
     overlay_state.sync_scan();
@@ -907,8 +927,10 @@ fn context_menu_properties_and_side_panel_work() {
         assert!(has_key(&rt, k), "missing context menu item {k}");
     }
 
-    // Clicking outside closes the menu without changing selection.
-    rt.click("context-backdrop");
+    // Clicking outside the menu panel (the backdrop's top-left corner) closes it without
+    // changing selection; clicking the backdrop key's centre could land on the menu panel.
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
     pump(&mut rt, 2);
     assert!(rt.state.context_menu.is_none());
     assert!(!has_key(&rt, "context-menu"));
@@ -1258,6 +1280,271 @@ fn delete_key_confirmations_cite_full_path_and_delete_after_confirm() {
     );
     let tree2 = rt.state.tree.clone().unwrap();
     assert!(tree2.find("top.txt").is_none(), "rescan reflects deletion");
+}
+
+fn set_search_text(rt: &mut Runtime<State>, text: &str) {
+    rt.update(|s, _tx| s.search.replace_text(text));
+    rt.frame(DT);
+    rt.frame(0.30);
+    pump(rt, 2);
+}
+
+#[test]
+fn file_view_lists_all_files_sorts_filters_selects_and_reveals_in_tree() {
+    let dir = make_sample_dir();
+    let state = state_from_dir(dir.path());
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    let tree = rt.state.tree.clone().unwrap();
+    let a = tree.find("Alpha/a.txt").unwrap();
+    let deep = tree.find("Alpha/sub/deep.bin").unwrap();
+    let log = tree.find("Beta/b.log").unwrap();
+    let top = tree.find("top.txt").unwrap();
+
+    // View tabs exist in Tree View; switching shows the flat all-files table.
+    assert!(has_key(&rt, "view-tabs"));
+    assert!(has_key(&rt, "view-tree-tab"));
+    assert!(has_key(&rt, "view-files-tab"));
+    assert!(has_key(&rt, "tree-head"));
+    rt.click("view-files-tab");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.view_mode, ViewMode::Files);
+    assert!(rt.state.file_ready);
+    for k in [
+        "view-tabs",
+        "file-list",
+        "file-head",
+        "file-viewport",
+        "file-rows",
+        "fsort-name",
+        "fsort-size",
+        "fsort-allocated",
+        "fsort-modified",
+        "frow-deep",
+    ] {
+        // deep.bin row id is dynamic; check via formatted key below.
+        if k == "frow-deep" {
+            continue;
+        }
+        assert!(has_key(&rt, k), "missing File View key {k}");
+    }
+    assert!(has_key(&rt, &format!("frow-{deep}")));
+    assert!(!has_key(&rt, "tree-head"));
+    // Default File View sort: Size descending, all four sample files.
+    assert_eq!(
+        rt.state.file_rows,
+        vec![deep, log, top, a],
+        "all files sorted largest first"
+    );
+    assert_eq!(rt.state.file_sort, FileSort::Size);
+    assert!(rt.state.file_sort_desc);
+
+    // Search box filters File View by file name (and the tree search popup stays closed).
+    rt.click("search");
+    type_text(&mut rt, "deep");
+    rt.frame(0.30);
+    pump(&mut rt, 3);
+    assert!(!rt.state.search_open);
+    assert!(!has_key(&rt, "search-results"));
+    assert_eq!(rt.state.file_filter, "deep");
+    assert_eq!(rt.state.file_rows, vec![deep]);
+    assert!(has_key(&rt, &format!("frow-{deep}")));
+
+    // Filtering also matches the containing folder path.
+    set_search_text(&mut rt, "Beta");
+    assert_eq!(rt.state.file_rows, vec![log]);
+    set_search_text(&mut rt, "");
+    assert_eq!(rt.state.file_rows.len(), 4);
+
+    // Column sorting: Name ascending/descending, then Size desc.
+    rt.click("fsort-name");
+    pump(&mut rt, 1);
+    assert_eq!(rt.state.file_sort, FileSort::Name);
+    assert!(!rt.state.file_sort_desc);
+    assert_eq!(rt.state.file_rows, vec![a, log, deep, top]);
+    rt.click("fsort-name");
+    pump(&mut rt, 1);
+    assert!(rt.state.file_sort_desc);
+    assert_eq!(rt.state.file_rows, vec![top, deep, log, a]);
+    rt.click("fsort-size");
+    pump(&mut rt, 1);
+    assert_eq!(rt.state.file_sort, FileSort::Size);
+    assert!(rt.state.file_sort_desc);
+    assert_eq!(rt.state.file_rows, vec![deep, log, top, a]);
+
+    // Keyboard navigation selects files in the File View; Delete asks to delete the selected
+    // file with its full path; cancel keeps it.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(DT);
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, deep);
+    assert_eq!(rt.state.file_cursor, Some(0));
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, log);
+    key(&mut rt, Key::Up);
+    assert_eq!(rt.state.selected, deep);
+    key(&mut rt, Key::Delete);
+    pump(&mut rt, 2);
+    let confirm = rt.state.confirm_delete.clone().expect("delete confirm");
+    assert_eq!(confirm.path, tree.path(deep));
+    assert!(has_key(&rt, "delete-dialog"));
+    rt.click("delete-cancel");
+    pump(&mut rt, 2);
+
+    // Right-click a different file row and choose Delete: the context-menu target is used,
+    // not the currently highlighted file.
+    rt.update(|s, _| s.open_context_menu(top, 200.0, 200.0));
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "context-menu"));
+    rt.click("ctx-delete");
+    pump(&mut rt, 2);
+    let confirm = rt
+        .state
+        .confirm_delete
+        .clone()
+        .expect("context delete confirm");
+    assert_eq!(confirm.path, tree.path(top));
+    assert_eq!(rt.state.selected, deep);
+    rt.click("delete-cancel");
+    pump(&mut rt, 2);
+
+    // Click a row to highlight it without leaving File View.
+    rt.click(&format!("frow-{deep}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.selected, deep);
+    assert_eq!(rt.state.view_mode, ViewMode::Files);
+
+    // Enter / double-click reveals the file in the tree, expanding its ancestors and loose
+    // files group, and switches to Tree View.
+    key(&mut rt, Key::Enter);
+    pump(&mut rt, 3);
+    assert_eq!(rt.state.view_mode, ViewMode::Tree);
+    assert_eq!(rt.state.selected, deep);
+    assert!(has_key(&rt, "tree-head"));
+    assert!(!has_key(&rt, "file-head"));
+    let sub = tree.find("Alpha/sub").unwrap();
+    assert!(rt.state.expanded.contains(&sub));
+    assert!(rt.state.files_open.contains(&sub));
+    assert!(
+        rt.state
+            .rows
+            .iter()
+            .any(|r| r.kind == RowKind::File && r.node == deep)
+    );
+    assert!(has_key(&rt, &format!("row-f-{deep}")));
+
+    // Returning to File View reuses the collected list and keeps the sort.
+    rt.click("view-files-tab");
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.file_rows.len(), 4);
+    assert_eq!(rt.state.file_rows[0], deep);
+    // Backspace/Left returns to Tree View without rescanning.
+    key(&mut rt, Key::Backspace);
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.view_mode, ViewMode::Tree);
+}
+
+#[test]
+fn check_for_updates_dialog_shows_available_up_to_date_and_error_states() {
+    let dir = make_sample_dir();
+    let state = state_from_dir(dir.path());
+    let mut rt = runtime(state);
+    settle_map(&mut rt);
+
+    // The header exposes Check for Updates on both the start screen and results.
+    assert!(has_key(&rt, "check-updates-btn"));
+    let idle = State::new_idle(true);
+    let mut start_rt = runtime(idle);
+    start_rt.frame(DT);
+    assert!(has_key(&start_rt, "check-updates-btn"));
+
+    // Available update state: dialog with release-page action and close controls.
+    rt.state.update_status = crate::update::UpdateStatus::Available {
+        latest: "v1.1.0".into(),
+        url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.1.0".into(),
+        name: "Saffron v1.1.0".into(),
+    };
+    rt.click("check-updates-btn");
+    pump(&mut rt, 2);
+    assert!(rt.state.update_dialog_open);
+    for k in [
+        "update-dialog",
+        "update-backdrop",
+        "update-x",
+        "update-open",
+        "update-retry",
+        "update-close",
+    ] {
+        assert!(has_key(&rt, k), "missing update dialog key {k}");
+    }
+    // Escape closes the dialog.
+    key(&mut rt, Key::Escape);
+    pump(&mut rt, 2);
+    assert!(!rt.state.update_dialog_open);
+    assert!(!has_key(&rt, "update-dialog"));
+
+    // Up-to-date state from the public release response.
+    rt.update(|s, _| {
+        s.apply_update_result(Ok(crate::update::ReleaseInfo {
+            tag: "v1.0.0".into(),
+            url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.0.0".into(),
+            name: "Saffron v1.0.0".into(),
+        }))
+    });
+    pump(&mut rt, 1);
+    rt.click("check-updates-btn");
+    pump(&mut rt, 2);
+    assert!(matches!(
+        rt.state.update_status,
+        crate::update::UpdateStatus::UpToDate { .. }
+    ));
+    for k in ["update-releases", "update-retry", "update-close"] {
+        assert!(has_key(&rt, k), "missing up-to-date key {k}");
+    }
+    assert!(!has_key(&rt, "update-open"));
+
+    // Retry switches to Checking; in headless mode no network call is made.
+    rt.click("update-retry");
+    pump(&mut rt, 2);
+    assert_eq!(
+        rt.state.update_status,
+        crate::update::UpdateStatus::Checking
+    );
+    assert!(has_key(&rt, "update-close"));
+
+    // An error shows the message and offers Retry + Releases Page.
+    rt.update(|s, _| s.apply_update_result(Err("offline test".into())));
+    pump(&mut rt, 2);
+    assert!(matches!(
+        rt.state.update_status,
+        crate::update::UpdateStatus::Error(_)
+    ));
+    for k in [
+        "update-error-releases",
+        "update-error-retry",
+        "update-close",
+        "update-x",
+    ] {
+        assert!(has_key(&rt, k), "missing error dialog key {k}");
+    }
+
+    // A newer release result becomes Available again.
+    rt.update(|s, _| {
+        s.apply_update_result(Ok(crate::update::ReleaseInfo {
+            tag: "v1.2.0".into(),
+            url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.2.0".into(),
+            name: "Saffron v1.2.0".into(),
+        }))
+    });
+    pump(&mut rt, 1);
+    assert!(matches!(
+        rt.state.update_status,
+        crate::update::UpdateStatus::Available { .. }
+    ));
+    rt.click("update-x");
+    pump(&mut rt, 2);
+    assert!(!rt.state.update_dialog_open);
 }
 
 /// Release-mode UI timing harness on the real `/usr` tree:
