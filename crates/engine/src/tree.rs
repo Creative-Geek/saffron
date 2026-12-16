@@ -214,13 +214,16 @@ impl Tree {
         if let Some(found) = self.find_by_names(path) {
             return Some(found);
         }
-        let target = path.trim_end_matches(['\\', '/']);
         if !self.nodes.iter().any(|n| n.path_override.is_some()) {
             return None;
         }
+        // Compare normalized separators so `C:\data/Proj` and `C:\data\Proj` both match a
+        // path override built with Windows backslashes (and vice versa on other hosts).
+        let target_norm = path.replace('\\', "/");
+        let target_norm = target_norm.trim_end_matches('/').to_ascii_lowercase();
         (0..self.nodes.len() as u32).find(|&i| {
-            let p = self.path(i);
-            p.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(target)
+            let p = self.path(i).replace('\\', "/");
+            p.trim_end_matches('/').to_ascii_lowercase() == target_norm
         })
     }
 
@@ -439,6 +442,17 @@ mod tests {
         w.push(d, Node::new("readme.txt", false));
         let f = w.find("C:\\Users\\readme.txt").unwrap_or(d);
         assert_eq!(w.path(f), "C:\\Users\\readme.txt");
+
+        // Merged multi-folder trees use path_override; either slash direction resolves.
+        let mut m = Tree::with_root("Multiple folders");
+        let mut anchor = Node::new("Proj", true);
+        anchor.path_override = Some("C:\\data\\Proj".into());
+        let a = m.push(0, anchor);
+        let alpha = m.push(a, Node::new("Alpha", true));
+        let file = m.push(alpha, Node::new("a.txt", false));
+        assert_eq!(m.path(file), "C:\\data\\Proj\\Alpha\\a.txt");
+        assert_eq!(m.find("C:\\data\\Proj/Alpha/a.txt"), Some(file));
+        assert_eq!(m.find("c:/data/proj/alpha/a.txt"), Some(file));
     }
 
     #[test]

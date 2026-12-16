@@ -1007,13 +1007,33 @@ fn context_menu_properties_and_side_panel_work() {
     assert!(rt.state.context_menu.is_none());
 }
 
-fn make_hidden_dir() -> TempDir {
+fn make_hidden_dir() -> (TempDir, &'static str, &'static str) {
     let dir = TempDir::new("hidden");
-    fs::create_dir_all(dir.path().join(".secret_dir")).unwrap();
-    fs::write(dir.path().join(".secret_dir/inside.txt"), b"hidden child").unwrap();
-    fs::write(dir.path().join(".secret_file"), b"dot file").unwrap();
+    // On Unix, dot-names are hidden by convention (walker marks them with 0x2). On Windows,
+    // hidden is the real FILE_ATTRIBUTE_HIDDEN bit, so set it with `attrib +h`.
+    let (dir_name, file_name) = if cfg!(windows) {
+        ("hidden_dir", "hidden_file.txt")
+    } else {
+        (".secret_dir", ".secret_file")
+    };
+    fs::create_dir_all(dir.path().join(dir_name)).unwrap();
+    fs::write(
+        dir.path().join(dir_name).join("inside.txt"),
+        b"hidden child",
+    )
+    .unwrap();
+    fs::write(dir.path().join(file_name), b"hidden file").unwrap();
     fs::write(dir.path().join("visible.txt"), b"visible").unwrap();
-    dir
+    #[cfg(windows)]
+    for path in [dir.path().join(dir_name), dir.path().join(file_name)] {
+        let status = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(&path)
+            .status()
+            .expect("run attrib +h");
+        assert!(status.success(), "attrib +h failed for {}", path.display());
+    }
+    (dir, dir_name, file_name)
 }
 
 fn temp_file_path(tag: &str) -> PathBuf {
@@ -1154,11 +1174,11 @@ fn loose_files_group_stats_exclude_subfolders() {
 
 #[test]
 fn hidden_dot_files_and_folders_are_listed_and_dimmed() {
-    let dir = make_hidden_dir();
+    let (dir, dir_name, file_name) = make_hidden_dir();
     let state = state_from_dir(dir.path());
     let tree = state.tree.clone().unwrap();
-    let hdir = tree.find(".secret_dir").expect("dot-folder scanned");
-    let hfile = tree.find(".secret_file").expect("dot-file scanned");
+    let hdir = tree.find(dir_name).expect("hidden folder scanned");
+    let hfile = tree.find(file_name).expect("hidden file scanned");
     let vfile = tree.find("visible.txt").unwrap();
     assert!(crate::state::node_hidden(tree.node(hdir)));
     assert!(crate::state::node_hidden(tree.node(hfile)));
