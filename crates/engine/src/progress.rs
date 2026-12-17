@@ -40,6 +40,9 @@ struct Inner {
     errors: AtomicU64,
     /// Raw bytes read so far (MFT chunks, etc.).
     io_bytes: AtomicU64,
+    /// Total raw bytes expected for the current read (e.g. MFT stream length), or 0 when the
+    /// backend cannot estimate it (directory walkers). Used for a determinate progress bar.
+    total_io_bytes: AtomicU64,
     done: AtomicBool,
     started: Instant,
 }
@@ -59,6 +62,7 @@ impl Progress {
             allocated: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             io_bytes: AtomicU64::new(0),
+            total_io_bytes: AtomicU64::new(0),
             done: AtomicBool::new(false),
             started: Instant::now(),
         }))
@@ -91,6 +95,19 @@ impl Progress {
         }
     }
 
+    /// Set the expected raw I/O total when the backend knows it (MFT stream length).
+    pub(crate) fn set_total_io_bytes(&self, n: u64) {
+        self.0.total_io_bytes.store(n, Ordering::Relaxed);
+    }
+
+    /// Replace the live counters with exact final totals (called once the tree is built).
+    pub(crate) fn set_counts(&self, files: u64, dirs: u64, bytes: u64, allocated: u64) {
+        self.0.files.store(files, Ordering::Relaxed);
+        self.0.dirs.store(dirs, Ordering::Relaxed);
+        self.0.bytes.store(bytes, Ordering::Relaxed);
+        self.0.allocated.store(allocated, Ordering::Relaxed);
+    }
+
     pub(crate) fn finish(&self) {
         self.0.done.store(true, Ordering::Release);
     }
@@ -105,6 +122,7 @@ impl Progress {
             allocated: i.allocated.load(Ordering::Relaxed),
             errors: i.errors.load(Ordering::Relaxed),
             io_bytes: i.io_bytes.load(Ordering::Relaxed),
+            total_io_bytes: i.total_io_bytes.load(Ordering::Relaxed),
             elapsed_ms: i.started.elapsed().as_secs_f64() * 1000.0,
             done: i.done.load(Ordering::Acquire),
         }
@@ -119,6 +137,8 @@ pub struct ProgressSnapshot {
     pub allocated: u64,
     pub errors: u64,
     pub io_bytes: u64,
+    /// Expected raw I/O bytes for a determinate bar; 0 means the total is unknown.
+    pub total_io_bytes: u64,
     pub elapsed_ms: f64,
     pub done: bool,
 }

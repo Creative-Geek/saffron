@@ -1,5 +1,6 @@
 //! Application state: scan lifecycle, tree rows, treemap cache, extensions, search, splitter.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -162,6 +163,7 @@ impl ScanSource {
 
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
+    pub node: u32,
     pub name: String,
     pub path: String,
     pub is_dir: bool,
@@ -289,6 +291,10 @@ pub struct State {
     pub context_menu: Option<ContextMenu>,
     pub properties_node: Option<u32>,
     pub confirm_delete: Option<DeleteConfirm>,
+    /// Nodes whose files/folders were deleted since the last scan. They stay in the tree
+    /// crossed out and their treemap tiles are painted red until a refresh (Scan) replaces
+    /// the tree without rescanning on delete.
+    pub deleted: HashSet<u32>,
     pub toast: Option<(String, f64)>,
 
     // extensions
@@ -412,6 +418,7 @@ impl State {
             context_menu: None,
             properties_node: None,
             confirm_delete: None,
+            deleted: HashSet::new(),
             selected_group: false,
             toast: None,
             ext_cache: HashMap::new(),
@@ -527,6 +534,10 @@ impl State {
             Ok(info) => update::status_for_release(info, update::CURRENT_VERSION),
             Err(e) => UpdateStatus::Error(e),
         };
+        crate::logging::log_line(
+            "INFO",
+            &format!("update check result: {:?}", self.update_status),
+        );
     }
 
     /// Open the release page (or the releases list) in the default browser.
@@ -729,6 +740,7 @@ impl State {
         self.context_menu = None;
         self.properties_node = None;
         self.confirm_delete = None;
+        self.deleted.clear();
         self.selected_group = false;
         self.drives = drives::list_drives();
         let path = match &self.source {
@@ -786,6 +798,14 @@ impl State {
 
     /// Run a scan synchronously (headless snapshots/tests). Records the error on failure.
     pub fn sync_scan(&mut self) {
+        crate::logging::log_line(
+            "INFO",
+            &format!(
+                "scan start: source={} method={:?}",
+                self.source.label(),
+                self.scan_method_pref
+            ),
+        );
         let opts = ScanOptions {
             method: self.scan_method_pref,
             hard_links: HardLinks::CountOnce,
@@ -796,6 +816,10 @@ impl State {
         match run_scan_source(&self.source, &opts) {
             Ok(scan) => self.apply_scan(scan),
             Err(e) => {
+                crate::logging::log_line(
+                    "ERROR",
+                    &format!("scan failed: source={} error={e}", self.source.label()),
+                );
                 self.scanning = false;
                 self.scan_error = Some(e.to_string());
                 self.tree = None;
@@ -820,6 +844,14 @@ impl State {
             progress: Some(progress.clone()),
         };
         let source = self.source.clone();
+        crate::logging::log_line(
+            "INFO",
+            &format!(
+                "scan start: source={} method={:?}",
+                source.label(),
+                self.scan_method_pref
+            ),
+        );
         let waker = self.waker.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -835,19 +867,6 @@ impl State {
         self.progress = Some(progress);
         self.cancel = Some(cancel);
         self.scan_rx = Some(rx);
-    }
-
-    /// Rescan the same target, returning to the current folder path when possible.
-    pub fn rescan(&mut self) {
-        self.context_menu = None;
-        self.properties_node = None;
-        self.confirm_delete = None;
-        self.pending_path = self.tree.as_ref().map(|t| t.path(self.cur_folder));
-        if self.headless_sync {
-            self.sync_scan();
-        } else if self.waker.is_some() {
-            self.start_scan();
-        }
     }
 
     pub fn cancel_scan(&mut self) {
@@ -883,10 +902,26 @@ impl State {
         self.context_menu = None;
         self.properties_node = None;
         self.confirm_delete = None;
+        self.deleted.clear();
         self.selected_group = false;
         self.generation = self.generation.wrapping_add(1);
         let tree = Arc::new(scan.tree);
         self.tree = Some(tree.clone());
+        let root_node = tree.node(tree.root);
+        crate::logging::log_line(
+            "INFO",
+            &format!(
+                "scan done: source={} method={} time_ms={:.0} files={} folders={} size={} allocated={} errors={}",
+                self.source.label(),
+                self.scan_method,
+                self.scan_elapsed_ms,
+                root_node.files,
+                root_node.dirs,
+                root_node.size,
+                root_node.allocated,
+                self.scan_errors
+            ),
+        );
 
         self.ext_cache.clear();
         self.ext_rx = None;
@@ -954,6 +989,8 @@ impl State {
                     || snap.dirs != self.progress_snapshot.dirs
                     || snap.bytes != self.progress_snapshot.bytes
                     || snap.errors != self.progress_snapshot.errors
+                    || snap.io_bytes != self.progress_snapshot.io_bytes
+                    || snap.total_io_bytes != self.progress_snapshot.total_io_bytes
                     || snap.done != self.progress_snapshot.done
                 {
                     changed = true;
@@ -967,6 +1004,10 @@ impl State {
                         changed = true;
                     }
                     Ok(Err(e)) => {
+                        crate::logging::log_line(
+                            "ERROR",
+                            &format!("scan failed: source={} error={e}", self.source.label()),
+                        );
                         self.scanning = false;
                         self.scan_error = Some(e.to_string());
                         self.cancel = None;
@@ -976,6 +1017,7 @@ impl State {
                         self.scan_rx = Some(rx);
                     }
                     Err(TryRecvError::Disconnected) => {
+                        crate::logging::log_line("ERROR", "scan worker stopped unexpectedly");
                         self.scanning = false;
                         if self.scan_error.is_none() {
                             self.scan_error = Some("scan worker stopped".into());
@@ -1497,34 +1539,66 @@ impl State {
         if !self.expanded.contains(&id) {
             return;
         }
-        // Loose files group comes first, before child folders; shown for every
-        // expanded folder that directly contains files.
-        let mut direct_files = 0usize;
+        // The loose-files group participates in the normal column sort alongside child
+        // folders: its weight is the direct-only loose file stats (never subfolders).
+        let loose = loose_file_stats(tree, id);
+        let mut entries: Vec<(bool, u32)> = Vec::new(); // (is_files_group, node)
+        if loose.files > 0 {
+            entries.push((true, id));
+        }
         for c in tree.children(id) {
-            if !tree.node(c).is_dir {
-                direct_files += 1;
+            if tree.node(c).is_dir {
+                entries.push((false, c));
             }
         }
-        if direct_files > 0 {
-            out.push(Row {
-                kind: RowKind::FilesGroup,
-                node: id,
-                depth: depth + 1,
-            });
-            if self.files_open.contains(&id) {
-                for f in
-                    tree.children_sorted_by(id, self.sort_key, self.sort_desc, NodeFilter::Files)
-                {
-                    out.push(Row {
-                        kind: RowKind::File,
-                        node: f,
-                        depth: depth + 2,
-                    });
+        let desc = self.sort_desc;
+        let key = self.sort_key;
+        entries.sort_unstable_by(|&(ga, a), &(gb, b)| {
+            let base = match (ga, gb) {
+                (true, true) => Ordering::Equal,
+                (false, false) => compare_nodes_for_sort(tree, a, b, key),
+                (true, false) => compare_group_to_dir(tree, a, b, key),
+                (false, true) => compare_group_to_dir(tree, b, a, key).reverse(),
+            };
+            let ord = if desc { base.reverse() } else { base };
+            let tie = match (ga, gb) {
+                (false, false) => tree.node(a).name.cmp(&tree.node(b).name),
+                (true, true) => Ordering::Equal,
+                (true, false) => loose_group_label(tree, a)
+                    .as_str()
+                    .cmp(tree.node(b).name.as_ref()),
+                (false, true) => tree
+                    .node(a)
+                    .name
+                    .as_ref()
+                    .cmp(loose_group_label(tree, b).as_str()),
+            };
+            ord.then_with(|| tie).then_with(|| a.cmp(&b))
+        });
+        for (is_group, node) in entries {
+            if is_group {
+                out.push(Row {
+                    kind: RowKind::FilesGroup,
+                    node,
+                    depth: depth + 1,
+                });
+                if self.files_open.contains(&node) {
+                    for f in tree.children_sorted_by(
+                        node,
+                        self.sort_key,
+                        self.sort_desc,
+                        NodeFilter::Files,
+                    ) {
+                        out.push(Row {
+                            kind: RowKind::File,
+                            node: f,
+                            depth: depth + 2,
+                        });
+                    }
                 }
+            } else {
+                self.walk_rows(tree, node, depth + 1, out);
             }
-        }
-        for d in tree.children_sorted_by(id, self.sort_key, self.sort_desc, NodeFilter::Dirs) {
-            self.walk_rows(tree, d, depth + 1, out);
         }
     }
 
@@ -1808,13 +1882,15 @@ impl State {
             }
             return true;
         }
-        // Highlighted inline file: highlight its parent folder row.
+        // Highlighted inline file: its loose-files group is its container, so Left treats
+        // the group like a folder and highlights the group row first. Another Left collapses
+        // the group, and the next Left highlights the parent folder row.
         let parent = node.parent;
         if parent == NONE {
             return false;
         }
         self.selected = parent;
-        self.selected_group = false;
+        self.selected_group = self.files_open.contains(&parent);
         self.cur_folder = parent;
         self.rebuild_rows();
         self.sel_tile = self.tile_for_node(parent);
@@ -2042,6 +2118,13 @@ impl State {
             self.toast = Some(("Cannot delete the scan root".into(), self.now + 2.5));
             return false;
         }
+        if node_deleted(&tree, &self.deleted, node) {
+            self.toast = Some((
+                "Already deleted — press Scan to refresh".into(),
+                self.now + 2.5,
+            ));
+            return false;
+        }
         let n = tree.node(node);
         let path = tree.path(node);
         if path.is_empty() {
@@ -2050,6 +2133,7 @@ impl State {
         self.context_menu = None;
         self.properties_node = None;
         self.confirm_delete = Some(DeleteConfirm {
+            node,
             name: n.name.to_string(),
             path,
             is_dir: n.is_dir,
@@ -2073,18 +2157,59 @@ impl State {
         };
         match res {
             Ok(()) => {
-                let msg = if c.permanent {
+                // Mark the entry deleted in place instead of rescanning the disk: the tree
+                // row is crossed out and its treemap tiles turn red until Scan refreshes.
+                self.deleted.insert(c.node);
+                self.refresh_map_marks();
+                let basic = if c.permanent {
                     format!("Deleted: {}", c.path)
                 } else {
                     format!("Moved to {}: {}", trash_label(), c.path)
                 };
-                self.toast = Some((msg, self.now + 3.5));
-                self.rescan();
+                self.toast = Some((format!("{basic} — press Scan to refresh"), self.now + 5.0));
+                crate::logging::log_line(
+                    "INFO",
+                    &format!("delete ok: path={} permanent={}", c.path, c.permanent),
+                );
             }
             Err(e) => {
+                crate::logging::log_line(
+                    "ERROR",
+                    &format!("delete failed: path={} error={e}", c.path),
+                );
                 self.toast = Some((format!("Delete failed: {e}"), self.now + 4.5));
             }
         }
+    }
+
+    /// True when `node` or any of its ancestors has been marked deleted since the last scan.
+    pub fn is_deleted(&self, node: u32) -> bool {
+        match &self.tree {
+            Some(tree) => node_deleted(tree, &self.deleted, node),
+            None => false,
+        }
+    }
+
+    /// Recolor the cached treemap raster with red tiles for marked-deleted entries without
+    /// re-laying out or rescanning.
+    pub fn refresh_map_marks(&mut self) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        if self.tiles.is_empty() || !self.map_layout_matches() {
+            return;
+        }
+        let raster = treemap::rasterize_marked(
+            &tree,
+            &self.tiles,
+            self.map_w as f64,
+            self.map_h as f64,
+            RASTER_SCALE,
+            &|node| node_deleted(&tree, &self.deleted, node),
+        );
+        let pixels = Pixels::new();
+        pixels.set(raster.width_px, raster.height_px, raster.rgba);
+        self.base = Some(pixels);
     }
 
     // ── treemap ─────────────────────────────────────────────────────────────────────────
@@ -2162,12 +2287,13 @@ impl State {
         );
         let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t1 = Instant::now();
-        let raster = treemap::rasterize(
+        let raster = treemap::rasterize_marked(
             &tree,
             &tiles,
             self.map_w as f64,
             self.map_h as f64,
             RASTER_SCALE,
+            &|node| node_deleted(&tree, &self.deleted, node),
         );
         let raster_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let pixels = Pixels::new();
@@ -2363,6 +2489,70 @@ impl State {
             parts.push(format!("{} errors", self.scan_errors));
         }
         parts.join("  ·  ")
+    }
+}
+
+fn compare_nodes_for_sort(tree: &Tree, a: u32, b: u32, key: SortKey) -> Ordering {
+    let (na, nb) = (tree.node(a), tree.node(b));
+    match key {
+        SortKey::Size => na.size.cmp(&nb.size),
+        SortKey::Allocated => na.allocated.cmp(&nb.allocated),
+        SortKey::Name => na.name.cmp(&nb.name),
+        SortKey::Modified => na.modified.cmp(&nb.modified),
+        SortKey::Items => {
+            let ia = na.files + na.dirs + u64::from(na.is_dir);
+            let ib = nb.files + nb.dirs + u64::from(nb.is_dir);
+            ia.cmp(&ib)
+        }
+        SortKey::Files => na.files.cmp(&nb.files),
+        SortKey::Folders => na.dirs.cmp(&nb.dirs),
+    }
+}
+
+fn loose_group_label(tree: &Tree, folder: u32) -> String {
+    let s = loose_file_stats(tree, folder);
+    let word = if s.files == 1 { "File" } else { "Files" };
+    format!(
+        "[{} {} in {}]",
+        fmt_thousands(s.files),
+        word,
+        tree.path(folder)
+    )
+}
+
+fn compare_group_to_dir(tree: &Tree, folder: u32, dir: u32, key: SortKey) -> Ordering {
+    let s = loose_file_stats(tree, folder);
+    let nd = tree.node(dir);
+    match key {
+        SortKey::Size => s.size.cmp(&nd.size),
+        SortKey::Allocated => s.allocated.cmp(&nd.allocated),
+        SortKey::Name => loose_group_label(tree, folder)
+            .as_str()
+            .cmp(nd.name.as_ref()),
+        SortKey::Modified => s.modified.cmp(&nd.modified),
+        SortKey::Items => s.files.cmp(&(nd.files + nd.dirs + u64::from(nd.is_dir))),
+        SortKey::Files => s.files.cmp(&nd.files),
+        SortKey::Folders => 0u64.cmp(&nd.dirs),
+    }
+}
+
+/// Whether `node` or any ancestor is in `deleted` (root is never deleted).
+pub fn node_deleted(tree: &Tree, deleted: &HashSet<u32>, mut node: u32) -> bool {
+    if deleted.is_empty() {
+        return false;
+    }
+    loop {
+        if deleted.contains(&node) {
+            return true;
+        }
+        if node == tree.root {
+            return false;
+        }
+        let parent = tree.node(node).parent;
+        if parent == NONE {
+            return false;
+        }
+        node = parent;
     }
 }
 

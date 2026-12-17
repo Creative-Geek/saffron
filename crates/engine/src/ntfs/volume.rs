@@ -240,6 +240,9 @@ impl MftSource for NtfsVolume {
     fn cluster_size(&self) -> u64 {
         self.bytes_per_cluster as u64
     }
+    fn total_bytes_hint(&self) -> Option<u64> {
+        (self.mft_valid_bytes > 0).then_some(self.mft_valid_bytes)
+    }
 
     fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()> {
         use std::collections::BTreeMap;

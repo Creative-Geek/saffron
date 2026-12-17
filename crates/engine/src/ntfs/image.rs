@@ -114,6 +114,15 @@ impl MftSource for NtfsImage {
         self.cluster_size
     }
 
+    fn total_bytes_hint(&self) -> Option<u64> {
+        let total = self
+            .extents
+            .iter()
+            .map(|&(_, clusters)| clusters.saturating_mul(self.cluster_size))
+            .fold(0u64, u64::saturating_add);
+        (total > 0).then_some(total)
+    }
+
     fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()> {
         let rs = self.record_size;
         let cluster = self.cluster_size;

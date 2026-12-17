@@ -1,4 +1,4 @@
-//! `saffron-engine` CLI and benchmark harness.
+//! `saffron-cli` — Saffron's fast scan engine CLI and benchmark harness.
 //!
 //! Commands:
 //!   scan <path> [--method auto|mft|walk] [--no-one-fs] [--hardlinks once|each]
@@ -19,15 +19,15 @@ use saffron_engine::{
 };
 
 const HELP: &str = "\
-saffron-engine — saffron scan engine CLI
+saffron-cli — Saffron's fast disk-usage scan CLI and benchmark harness
 
 USAGE:
-  saffron-engine scan <path> [--method auto|mft|walk] [--no-one-fs]
-                            [--hardlinks once|each] [--top N] [--ext N] [--search QUERY]
-  saffron-engine mft <dump-or-image> [--root-name NAME] [--hardlinks once|each] [--top N] [--ext N]
-  saffron-engine bench <path> [--runs N] [--warmup N] [--walk] [--no-one-fs]
-  saffron-engine dump-mft <drive> <out>
-  saffron-engine --help | --version
+  saffron-cli scan <path> [--method auto|mft|walk] [--no-one-fs]
+                          [--hardlinks once|each] [--top N] [--ext N] [--search QUERY]
+  saffron-cli mft <dump-or-image> [--root-name NAME] [--hardlinks once|each] [--top N] [--ext N]
+  saffron-cli bench <path> [--runs N] [--warmup N] [--walk] [--no-one-fs]
+  saffron-cli dump-mft <drive> <out>
+  saffron-cli --help | --version
 
 NOTES:
   scan   MFT is used only on Windows NTFS with Administrator rights; otherwise a directory
@@ -74,7 +74,10 @@ fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("saffron-engine {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "saffron-cli {} (Saffron scan engine)",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(())
         }
         "scan" => cmd_scan(rest),

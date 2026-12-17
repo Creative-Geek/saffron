@@ -194,6 +194,10 @@ pub fn build_tree(
 pub trait MftSource {
     fn record_size(&self) -> usize;
     fn cluster_size(&self) -> u64;
+    /// Expected total bytes of the MFT stream, when known, for determinate progress UI.
+    fn total_bytes_hint(&self) -> Option<u64> {
+        None
+    }
     /// Call `sink(first_record, bytes)` for each chunk, in MFT order.
     fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()>;
 }
@@ -224,6 +228,11 @@ pub fn scan_source_with<S: MftSource + Send>(
         record_size: record_size as u32,
         ..Default::default()
     };
+    if let Some(p) = progress
+        && let Some(total) = source.total_bytes_hint()
+    {
+        p.set_total_io_bytes(total);
+    }
     let started = std::time::Instant::now();
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, AlignedBuf)>(3);
     let mut records = Vec::new();
@@ -248,6 +257,37 @@ pub fn scan_source_with<S: MftSource + Send>(
             }
             let (mut parsed, corrupt) = parse_chunk(&mut buf, record_size, first, cluster_size);
             stats.records_corrupt += corrupt;
+            // Live progress while the MFT is still being read/parsed: approximate totals from
+            // the records seen so far so the dialog shows moving file/size counters instead of
+            // zeros for the whole read. The final exact totals replace these once the tree is
+            // built below.
+            if let Some(p) = progress {
+                let (mut files, mut dirs, mut bytes, mut allocated) = (0u64, 0u64, 0u64, 0u64);
+                for rec in &parsed {
+                    let names = if rec.names.len() <= 1 {
+                        rec.names.len() as u64
+                    } else {
+                        visible_names(&rec.names).len() as u64
+                    };
+                    if rec.base == 0 {
+                        if rec.is_dir {
+                            dirs = dirs.saturating_add(names);
+                        } else {
+                            files = files.saturating_add(names);
+                        }
+                    }
+                    let mult = if links == HardLinks::CountEach && rec.base == 0 {
+                        names.max(1)
+                    } else {
+                        1
+                    };
+                    if let Some(sz) = rec.data_size {
+                        bytes = bytes.saturating_add(sz.saturating_mul(mult));
+                    }
+                    allocated = allocated.saturating_add(rec.allocated.saturating_mul(mult));
+                }
+                p.add_counts(files, dirs, bytes, allocated);
+            }
             records.append(&mut parsed);
         }
         reader.join().expect("MFT reader thread panicked")
@@ -264,7 +304,7 @@ pub fn scan_source_with<S: MftSource + Send>(
     stats.build_time = started.elapsed();
     if let Some(p) = progress {
         let root = tree.node(tree.root);
-        p.add_counts(root.files, root.dirs, root.size, root.allocated);
+        p.set_counts(root.files, root.dirs, root.size, root.allocated);
     }
     Ok((tree, stats, cancelled))
 }
@@ -327,6 +367,13 @@ impl MftSource for MftFile {
     }
     fn cluster_size(&self) -> u64 {
         self.cluster_size
+    }
+    fn total_bytes_hint(&self) -> Option<u64> {
+        self.file
+            .metadata()
+            .ok()
+            .map(|m| m.len())
+            .filter(|&n| n > 0)
     }
     fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()> {
         let chunk = CHUNK_BYTES / self.record_size * self.record_size;
@@ -520,6 +567,42 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         assert!(scan_source(MftFile::open(&path).unwrap(), "C:\\", HardLinks::CountOnce).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn scan_source_reports_progress_and_io_total() {
+        let path = std::env::temp_dir().join(format!(
+            "saffron-progress-{}-{}.mft",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, synthetic_mft()).unwrap();
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        let source = MftFile::open(&path).unwrap();
+        let progress = Progress::new();
+        let cancel = CancelToken::new();
+        let (tree, stats, cancelled) = scan_source_with(
+            source,
+            "C:\\",
+            HardLinks::CountOnce,
+            &cancel,
+            Some(&progress),
+        )
+        .unwrap();
+        let snap = progress.snapshot();
+        let root = tree.node(tree.root);
+        assert!(!cancelled);
+        assert_eq!(snap.files, root.files);
+        assert_eq!(snap.dirs, root.dirs);
+        assert_eq!(snap.bytes, root.size);
+        assert_eq!(snap.allocated, root.allocated);
+        assert_eq!(snap.io_bytes, stats.bytes_read);
+        assert_eq!(snap.total_io_bytes, file_len);
+        assert!(snap.total_io_bytes > 0 && snap.io_bytes > 0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

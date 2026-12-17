@@ -233,8 +233,8 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
         .position(|r| r.kind == RowKind::Dir && r.node == tree.find("Alpha/sub").unwrap())
         .expect("Alpha/sub row");
     assert!(
-        group_idx < sub_idx,
-        "files group comes before child folders"
+        sub_idx < group_idx,
+        "files group sorts with child folders by size (Alpha/sub 8192 B before 5 B group)"
     );
     assert!(
         !rt.state
@@ -290,10 +290,8 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
         "expander collapses Alpha"
     );
 
-    // Keyboard: blur any focus and collapse the root files group (left open by revealing
-    // top.txt) so the rows are root -> root files group -> Alpha. Right expands Alpha, Right
-    // again moves into its files group, expands it, then selects the first file; Left goes back
-    // out to the parent folder.
+    // Keyboard: blur focus and collapse the root files group (left open by revealing
+    // top.txt). Rows are root -> Alpha -> Beta -> root files group (sorted by size).
     if rt.state.files_open.contains(&root) {
         rt.click(&format!("files-exp-{root}"));
         pump(&mut rt, 2);
@@ -301,32 +299,43 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
     rt.update(|_, tx| tx.blur());
     rt.frame(DT);
     key(&mut rt, Key::Down);
-    assert!(
-        rt.state.selected_group,
-        "ArrowDown selects the files group row"
-    );
-    key(&mut rt, Key::Down);
     assert_eq!(rt.state.selected, alpha, "ArrowDown selects Alpha");
     assert!(!rt.state.expanded.contains(&alpha));
     key(&mut rt, Key::Right);
     assert!(rt.state.expanded.contains(&alpha), "Right expands Alpha");
     key(&mut rt, Key::Right);
-    assert!(rt.state.selected_group, "Right enters the files group");
+    assert_eq!(
+        rt.state.selected,
+        tree.find("Alpha/sub").unwrap(),
+        "Right moves into Alpha's first sorted child (sub)"
+    );
+    key(&mut rt, Key::Down);
+    assert!(rt.state.selected_group, "Down selects Alpha's files group");
+    assert_eq!(rt.state.selected, alpha);
     key(&mut rt, Key::Right);
     assert!(
         rt.state.files_open.contains(&alpha),
-        "Right expands the files group"
+        "Right expands the group"
     );
     key(&mut rt, Key::Right);
     assert_eq!(
         rt.state.selected, alpha_file,
         "Right moves into the loose file"
     );
-    // Left on a file highlights its parent folder (keeping it expanded/opened).
+    // Left on a file highlights its loose-files group first (like its parent container).
     key(&mut rt, Key::Left);
     assert_eq!(rt.state.selected, alpha);
+    assert!(rt.state.selected_group, "Left highlights the files group");
+    assert!(rt.state.files_open.contains(&alpha));
+    assert!(rt.state.expanded.contains(&alpha));
+    // Another Left collapses the highlighted expanded group.
+    key(&mut rt, Key::Left);
+    assert!(!rt.state.files_open.contains(&alpha));
+    assert!(rt.state.selected_group);
+    // Left on the collapsed group highlights the folder row.
+    key(&mut rt, Key::Left);
     assert!(!rt.state.selected_group);
-    assert_eq!(rt.state.cur_folder, alpha);
+    assert_eq!(rt.state.selected, alpha);
     assert!(rt.state.expanded.contains(&alpha));
     // Left on the highlighted expanded folder collapses it without leaving it.
     key(&mut rt, Key::Left);
@@ -339,10 +348,10 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
     assert!(rt.state.expanded.contains(&root));
     // Left on the highlighted expanded root collapses it too.
     key(&mut rt, Key::Left);
-    assert!(rt.state.expanded.contains(&alpha) == false);
+    assert!(!rt.state.expanded.contains(&alpha));
     assert_eq!(rt.state.selected, root);
     assert!(!rt.state.expanded.contains(&root));
-    // Right expands the highlighted collapsed root again; Backspace is still a quick "go up".
+    // Right expands the highlighted collapsed root again; Enter activates it; Backspace up.
     key(&mut rt, Key::Right);
     assert!(rt.state.expanded.contains(&root));
     key(&mut rt, Key::Enter);
@@ -635,13 +644,16 @@ fn scanning_overlay_and_async_scan_lifecycle() {
         bytes: 5_000_000,
         allocated: 6_000_000,
         errors: 0,
-        io_bytes: 0,
+        io_bytes: 4_000_000,
+        total_io_bytes: 10_000_000,
         elapsed_ms: 900.0,
         done: false,
     };
     let mut o_rt = runtime(overlay_state);
     o_rt.frame(DT);
     assert!(o_rt.presented("scanning-overlay").is_some());
+    assert!(has_key(&o_rt, "scan-progress-track"));
+    assert!(has_key(&o_rt, "scan-progress-fill"));
     assert!(has_key(&o_rt, "cancel-scan"));
     assert!(!has_key(&o_rt, "treemap"));
 }
@@ -779,6 +791,72 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
 }
 
 #[test]
+fn deleted_folder_marks_descendants_and_loose_groups_sort_with_folders() {
+    // Pure state test: deleting a folder marks all of its descendants crossed-out/red.
+    let dir = make_sample_dir();
+    let mut state = state_from_dir(dir.path());
+    let tree = state.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    let deep = tree.find("Alpha/sub/deep.bin").unwrap();
+    let top = tree.find("top.txt").unwrap();
+    state.deleted.insert(alpha);
+    assert!(state.is_deleted(alpha));
+    assert!(state.is_deleted(deep));
+    assert!(state.is_deleted(tree.find("Alpha/sub").unwrap()));
+    assert!(!state.is_deleted(top));
+    state.refresh_map_marks();
+
+    // File groups sort with sibling folders using their direct-file totals.
+    let mut t = Tree::with_root("/");
+    let big = t.push(0, Node::new("BigFolder", true));
+    let mut f = Node::new("big.bin", false);
+    f.size = 5000;
+    t.push(big, f);
+    let small = t.push(0, Node::new("SmallFolder", true));
+    let mut f = Node::new("small.txt", false);
+    f.size = 10;
+    t.push(small, f);
+    for (name, size) in [("a.dat", 2000u64), ("b.dat", 1000)] {
+        let mut f = Node::new(name, false);
+        f.size = size;
+        t.push(0, f);
+    }
+    t.compute_totals();
+    let root = t.root;
+    let mut state = State::from_tree(PathBuf::from("/synthetic"), t, true);
+    let position = |state: &State, kind: RowKind, node: u32| {
+        state
+            .rows
+            .iter()
+            .position(|r| r.kind == kind && r.node == node)
+            .unwrap_or_else(|| panic!("row {kind:?} {node} missing from {:?}", state.rows))
+    };
+    // Default Size descending: BigFolder (5000) -> loose group (3000) -> SmallFolder (10).
+    let g = position(&state, RowKind::FilesGroup, root);
+    let b = position(&state, RowKind::Dir, big);
+    let s = position(&state, RowKind::Dir, small);
+    assert!(
+        b < g && g < s,
+        "size order Big < group < Small: {b} {g} {s}"
+    );
+    // Name ascending: directory names before the bracketed group label.
+    state.set_sort(saffron_engine::SortKey::Name);
+    let g = position(&state, RowKind::FilesGroup, root);
+    let b = position(&state, RowKind::Dir, big);
+    let s = position(&state, RowKind::Dir, small);
+    assert!(
+        b < s && s < g,
+        "name order Big < Small < group: {b} {s} {g}"
+    );
+    // Size descending again puts the group back in the middle.
+    state.set_sort(saffron_engine::SortKey::Size);
+    let g = position(&state, RowKind::FilesGroup, root);
+    let b = position(&state, RowKind::Dir, big);
+    let s = position(&state, RowKind::Dir, small);
+    assert!(b < g && g < s);
+}
+
+#[test]
 fn windows_explorer_commands_quote_paths_with_spaces() {
     // Explorer's /select, switch must have only the path quoted; quoting the whole argument
     // (as std::process::Command::arg does) made Explorer open Documents for paths with spaces.
@@ -812,19 +890,31 @@ fn left_arrow_collapses_files_group_then_folder_step_by_step() {
     let mut rt = runtime(state);
     settle_map(&mut rt);
 
-    // Open root loose files, expand Alpha, open its loose files, highlight Alpha's group.
+    let alpha_file = tree.find("Alpha/a.txt").unwrap();
+    // Open root loose files, expand Alpha, open its loose files, highlight the file inside
+    // Alpha's group.
     rt.click(&format!("files-exp-{root}"));
     pump(&mut rt, 2);
     rt.click(&format!("exp-{alpha}"));
     pump(&mut rt, 2);
     rt.click(&format!("files-exp-{alpha}"));
     pump(&mut rt, 2);
-    rt.click(&format!("row-g-{alpha}"));
+    rt.click(&format!("row-f-{alpha_file}"));
     pump(&mut rt, 2);
-    assert!(rt.state.selected_group && rt.state.files_open.contains(&alpha));
+    assert_eq!(rt.state.selected, alpha_file);
+    assert!(!rt.state.selected_group);
+    assert!(rt.state.files_open.contains(&alpha));
     assert!(rt.state.expanded.contains(&alpha));
 
-    // Left 1: collapse the loose-files group; selection stays on the group row.
+    // Left 1 on a file inside a file group: highlight that group row (treat group like folder),
+    // keeping the group open.
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(rt.state.selected_group, "group row is highlighted first");
+    assert_eq!(rt.state.cur_folder, alpha);
+    assert!(rt.state.files_open.contains(&alpha), "group stays open");
+
+    // Left 2: collapse the loose-files group; selection stays on the group row.
     key(&mut rt, Key::Left);
     assert!(
         !rt.state.files_open.contains(&alpha),
@@ -834,13 +924,13 @@ fn left_arrow_collapses_files_group_then_folder_step_by_step() {
     assert_eq!(rt.state.selected, alpha);
     assert!(rt.state.expanded.contains(&alpha), "folder stays expanded");
 
-    // Left 2: highlight the Alpha folder row (nothing collapsed yet).
+    // Left 3: highlight the Alpha folder row (nothing collapsed yet).
     key(&mut rt, Key::Left);
     assert!(!rt.state.selected_group);
     assert_eq!(rt.state.selected, alpha);
     assert!(rt.state.expanded.contains(&alpha));
 
-    // Left 3: collapse the highlighted folder, staying on it.
+    // Left 4: collapse the highlighted folder, staying on it.
     key(&mut rt, Key::Left);
     assert!(
         !rt.state.expanded.contains(&alpha),
@@ -849,13 +939,13 @@ fn left_arrow_collapses_files_group_then_folder_step_by_step() {
     assert_eq!(rt.state.selected, alpha);
     assert_eq!(rt.state.cur_folder, alpha);
 
-    // Left 4: highlight the parent root folder row (still expanded).
+    // Left 5: highlight the parent root folder row (still expanded).
     key(&mut rt, Key::Left);
     assert_eq!(rt.state.selected, root);
     assert_eq!(rt.state.cur_folder, root);
     assert!(rt.state.expanded.contains(&root));
 
-    // Left 5: collapse the root folder; Left again on collapsed root is a no-op.
+    // Left 6: collapse the root folder; Left again on collapsed root is a no-op.
     key(&mut rt, Key::Left);
     assert!(!rt.state.expanded.contains(&root));
     assert_eq!(rt.state.selected, root);
@@ -1278,7 +1368,8 @@ fn delete_key_confirmations_cite_full_path_and_delete_after_confirm() {
     assert!(rt.state.confirm_delete.is_none());
     assert!(disk_path.exists());
 
-    // Confirm permanent delete: the file is removed and the view rescans.
+    // Confirm permanent delete: the file is removed and marked deleted in place (no rescan):
+    // the row stays crossed out and its map tile turns red until Scan refreshes.
     rt.key(KeyEvent {
         key: Key::Delete,
         mods: Mods::SHIFT,
@@ -1296,10 +1387,44 @@ fn delete_key_confirmations_cite_full_path_and_delete_after_confirm() {
         rt.state
             .toast
             .as_ref()
-            .is_some_and(|t| t.0.starts_with("Deleted:"))
+            .is_some_and(|t| t.0.starts_with("Deleted:") && t.0.contains("press Scan to refresh"))
     );
+    let tree_marked = rt.state.tree.clone().unwrap();
+    assert!(
+        tree_marked.find("top.txt").is_some(),
+        "deleted file remains in the tree until refresh"
+    );
+    assert!(rt.state.is_deleted(top_file));
+    assert!(rt.state.deleted.contains(&top_file));
+    assert!(has_key(&rt, &format!("row-f-{top_file}")));
+    assert_eq!(rt.state.selected, top_file);
+
+    // A second Delete on the already-deleted entry refuses without a confirmation dialog.
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::NONE,
+    });
+    pump(&mut rt, 2);
+    assert!(rt.state.confirm_delete.is_none());
+    assert!(
+        rt.state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.0.contains("Already deleted"))
+    );
+
+    // Scan refreshes the same source: the deleted entry disappears from the tree and marks clear.
+    rt.click("scan-btn");
+    pump(&mut rt, 4);
+    settle_map(&mut rt);
     let tree2 = rt.state.tree.clone().unwrap();
-    assert!(tree2.find("top.txt").is_none(), "rescan reflects deletion");
+    assert!(
+        tree2.find("top.txt").is_none(),
+        "refresh (Scan) removes the deleted file from view"
+    );
+    assert!(rt.state.deleted.is_empty());
+    assert!(!rt.state.is_deleted(top_file));
+    assert!(!has_key(&rt, &format!("row-f-{top_file}")));
 }
 
 fn set_search_text(rt: &mut Runtime<State>, text: &str) {

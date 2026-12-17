@@ -17,6 +17,8 @@ mod actions;
 mod drives;
 mod icons;
 #[allow(unsafe_code)]
+mod logging;
+#[allow(unsafe_code)]
 mod remove;
 mod state;
 #[cfg(test)]
@@ -110,8 +112,13 @@ fn setup(s: &mut State, waker: Waker) {
     }
 }
 
-fn poll(s: &mut State, t: f64, _tx: &mut Tx) -> bool {
-    s.tick(t)
+fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let changed = s.tick(t);
+    if s.scanning {
+        // Keep the timer and progress counters updating smoothly while a large scan runs.
+        tx.wake_after(std::time::Duration::from_millis(50));
+    }
+    changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -225,7 +232,8 @@ fn scene_scanning(s: &mut State) {
         bytes: 41_234_567_890,
         allocated: 42_000_000_000,
         errors: 0,
-        io_bytes: 0,
+        io_bytes: 82_000_000,
+        total_io_bytes: 200_000_000,
         elapsed_ms: 4_250.0,
         done: false,
     };
@@ -250,6 +258,16 @@ fn scene_properties(s: &mut State) {
 fn scene_delete(s: &mut State) {
     scene_file(s);
     let _ = s.request_delete(false);
+}
+
+fn scene_deleted(s: &mut State) {
+    scene_folder(s);
+    let target = s.cur_folder;
+    let root = s.tree.as_ref().map(|t| t.root).unwrap_or(0);
+    if target != root {
+        s.deleted.insert(target);
+        s.refresh_map_marks();
+    }
 }
 
 fn scene_files(s: &mut State) {
@@ -289,16 +307,16 @@ fn scene_selected_root(s: &mut State) {
 fn scene_updates(s: &mut State) {
     s.update_dialog_open = true;
     s.update_status = crate::update::UpdateStatus::UpToDate {
-        latest: "v1.0.0".into(),
+        latest: "v1.1.0".into(),
     };
 }
 
 fn scene_update_available(s: &mut State) {
     s.update_dialog_open = true;
     s.update_status = crate::update::UpdateStatus::Available {
-        latest: "v1.1.0".into(),
-        url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.1.0".into(),
-        name: "Saffron v1.1.0".into(),
+        latest: "v1.2.0".into(),
+        url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.2.0".into(),
+        name: "Saffron v1.2.0".into(),
     };
 }
 
@@ -338,6 +356,10 @@ fn cli_early_exit() -> Option<i32> {
 }
 
 fn main() {
+    let cli_only = std::env::args()
+        .skip(1)
+        .any(|a| matches!(a.as_str(), "--version" | "-V" | "--check-updates"));
+    logging::init(!is_headless_run() && !cli_only);
     if let Some(code) = cli_early_exit() {
         std::process::exit(code);
     }
@@ -375,6 +397,7 @@ fn app_spec() -> AppSpec<State> {
             ("context", scene_context),
             ("properties", scene_properties),
             ("delete", scene_delete),
+            ("deleted", scene_deleted),
             ("updates", scene_updates),
             ("update-available", scene_update_available),
             ("file-view", scene_file_view),

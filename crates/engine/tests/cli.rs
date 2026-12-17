@@ -1,16 +1,16 @@
-//! CLI integration tests for `saffron-engine`.
+//! CLI integration tests for `saffron-cli`.
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_saffron-engine")
+    env!("CARGO_BIN_EXE_saffron-cli")
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "saffron-engine-cli-{tag}-{}-{}",
+        "saffron-cli-test-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

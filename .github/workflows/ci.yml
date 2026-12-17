@@ -92,7 +92,7 @@ jobs:
           name: saffron-linux-x86_64
           path: |
             target/release/saffron
-            target/release/saffron-engine
+            target/release/saffron-cli
           if-no-files-found: error
 
       - name: Upload artifacts (Windows)
@@ -102,5 +102,5 @@ jobs:
           name: saffron-windows-x86_64
           path: |
             target/release/saffron.exe
-            target/release/saffron-engine.exe
+            target/release/saffron-cli.exe
           if-no-files-found: error

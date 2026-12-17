@@ -1195,11 +1195,12 @@ fn file_row(s: &State, i: usize) -> El {
     let node = tree.node(id);
     let selected = s.selected == id && !s.selected_group;
     let hidden = crate::state::node_hidden(node);
+    let deleted = s.is_deleted(id);
     let bg = if selected { SEL } else { PANEL };
     let hover_bg = if selected { SEL } else { HOVER };
     let primary = if selected {
         Color::WHITE
-    } else if hidden {
+    } else if deleted || hidden {
         DIM2
     } else {
         TEXT
@@ -1231,11 +1232,32 @@ fn file_row(s: &State, i: usize) -> El {
     let attr = if hidden { "AH" } else { "A" };
 
     let icon_el = icon(icons::file_icon(node.name.as_ref()), 16.0);
-    let icon_el = if hidden {
-        icon_el.opacity(if selected { 0.72 } else { 0.5 })
+    let icon_opacity = if deleted {
+        if selected { 0.35 } else { 0.28 }
+    } else if hidden {
+        if selected { 0.72 } else { 0.5 }
+    } else {
+        1.0
+    };
+    let icon_el = if icon_opacity < 1.0 {
+        icon_el.opacity(icon_opacity)
     } else {
         icon_el
     };
+    let node_name = node.name.to_string();
+    let name_len = node_name.len();
+    let mut name_text = text(node_name)
+        .font(body_style())
+        .color(primary)
+        .shrink()
+        .truncate();
+    if deleted {
+        name_text = name_text.strike(
+            0,
+            name_len,
+            Some(if selected { Color::WHITE } else { DANGER }),
+        );
+    }
     let name_cell = row()
         .w(FILE_NAME_W)
         .h_full()
@@ -1245,13 +1267,7 @@ fn file_row(s: &State, i: usize) -> El {
         .pr(6.0)
         .gap(5.0)
         .child(icon_el)
-        .child(
-            text(node.name.to_string())
-                .font(body_style())
-                .color(primary)
-                .shrink()
-                .truncate(),
-        );
+        .child(name_text);
     let folder_cell = row()
         .grow(1.0)
         .shrink()
@@ -1369,6 +1385,7 @@ fn tree_row(s: &State, i: usize) -> El {
     };
     let selected = s.is_row_selected(&r);
     let hidden = crate::state::node_hidden(node);
+    let deleted = s.is_deleted(r.node);
     let bg = if selected { SEL } else { PANEL };
     let hover_bg = if selected { SEL } else { HOVER };
 
@@ -1453,8 +1470,15 @@ fn tree_row(s: &State, i: usize) -> El {
             RowKind::File => icon(icons::file_icon(node.name.as_ref()), 16.0),
             RowKind::FilesGroup => unreachable!(),
         };
-        let icon_el = if hidden {
-            icon_el.opacity(if selected { 0.72 } else { 0.5 })
+        let icon_opacity = if deleted {
+            if selected { 0.35 } else { 0.28 }
+        } else if hidden {
+            if selected { 0.72 } else { 0.5 }
+        } else {
+            1.0
+        };
+        let icon_el = if icon_opacity < 1.0 {
+            icon_el.opacity(icon_opacity)
         } else {
             icon_el
         };
@@ -1484,7 +1508,9 @@ fn tree_row(s: &State, i: usize) -> El {
             )
         }
     };
-    let text_color = if selected {
+    let text_color = if deleted {
+        if selected { Color::WHITE } else { DIM2 }
+    } else if selected {
         Color::WHITE
     } else if hidden || r.kind == RowKind::FilesGroup {
         DIM
@@ -1496,18 +1522,25 @@ fn tree_row(s: &State, i: usize) -> El {
     } else {
         4.0
     };
-    name_cell = name_cell.child(
-        text(label)
-            .font(if hidden && r.kind == RowKind::Dir && !selected {
-                TextStyle::new(12.5, 400.0)
-            } else {
-                style
-            })
-            .color(text_color)
-            .shrink()
-            .truncate()
-            .ml(text_ml),
-    );
+    let label_len = label.len();
+    let mut label_el = text(label)
+        .font(if hidden && r.kind == RowKind::Dir && !selected {
+            TextStyle::new(12.5, 400.0)
+        } else {
+            style
+        })
+        .color(text_color)
+        .shrink()
+        .truncate()
+        .ml(text_ml);
+    if deleted {
+        label_el = label_el.strike(
+            0,
+            label_len,
+            Some(if selected { Color::WHITE } else { DANGER }),
+        );
+    }
+    name_cell = name_cell.child(label_el);
 
     let share = if r.kind == RowKind::FilesGroup {
         // Loose files are a share of the containing folder, not of its parent folder.
@@ -1845,14 +1878,20 @@ fn map_tooltip(s: &State) -> Option<El> {
                     .truncate(),
             )
             .child(
-                text(format!(
-                    "{} logical · {} allocated{}",
-                    fmt_bytes(n.size),
-                    fmt_bytes(n.allocated),
-                    if n.is_dir { " · folder" } else { "" }
-                ))
+                text({
+                    let mut line = format!(
+                        "{} logical · {} allocated{}",
+                        fmt_bytes(n.size),
+                        fmt_bytes(n.allocated),
+                        if n.is_dir { " · folder" } else { "" }
+                    );
+                    if s.is_deleted(t.node) {
+                        line.push_str(" · deleted (Scan to refresh)");
+                    }
+                    line
+                })
                 .font(small_style())
-                .color(TEXT)
+                .color(if s.is_deleted(t.node) { DANGER } else { TEXT })
                 .truncate(),
             ),
     )
@@ -2867,6 +2906,48 @@ fn scanning_overlay(s: &State) -> El {
             snap.elapsed_ms / 1000.0
         )
     };
+    let track_w = 476.0f32;
+    let has_total = snap.total_io_bytes > 0;
+    let frac = if has_total {
+        (snap.io_bytes as f64 / snap.total_io_bytes as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let fill = if has_total {
+        let w = (track_w * frac).max(if frac > 0.0 { 2.0 } else { 0.0 });
+        el().key("scan-progress-fill")
+            .absolute(0.0, 0.0)
+            .w(w)
+            .h(8.0)
+            .radius(4.0)
+            .fill(rgb(0xf0c04a))
+    } else {
+        let seg = 136.0f32;
+        let phase = (snap.elapsed_ms / 1000.0 * 0.55).fract() as f32;
+        el().key("scan-progress-fill")
+            .absolute(phase * (track_w - seg), 0.0)
+            .w(seg)
+            .h(8.0)
+            .radius(4.0)
+            .fill(rgb(0xf0c04a))
+    };
+    let progress_text = if has_total {
+        let pct = (frac * 100.0).round() as u32;
+        if snap.io_bytes >= snap.total_io_bytes {
+            format!(
+                "Finalizing scan · {pct}% · {} read",
+                fmt_bytes(snap.io_bytes)
+            )
+        } else {
+            format!(
+                "Reading MFT · {pct}% · {} of {} read",
+                fmt_bytes(snap.io_bytes),
+                fmt_bytes(snap.total_io_bytes)
+            )
+        }
+    } else {
+        "Scanning folders…".to_string()
+    };
     col()
         .key("scanning-overlay")
         .absolute(0.0, 0.0)
@@ -2891,6 +2972,15 @@ fn scanning_overlay(s: &State) -> El {
                         .color(TEXT),
                 )
                 .child(text(stats).font(body_style()).color(DIM))
+                .child(
+                    el().key("scan-progress-track")
+                        .w(track_w)
+                        .h(8.0)
+                        .radius(4.0)
+                        .fill(PANEL3)
+                        .child(fill),
+                )
+                .child(text(progress_text).font(small_style()).color(DIM))
                 .child(
                     row().w_full().justify_end().child(
                         button("cancel-scan", "Cancel", false)

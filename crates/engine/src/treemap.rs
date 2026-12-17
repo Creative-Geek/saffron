@@ -322,6 +322,20 @@ pub struct Raster {
 /// Paint the tile layout once into an RGBA buffer at `scale` device pixels per layout unit.
 /// Folders get a darker header band; tiles get the reference's small inter-tile gap.
 pub fn rasterize(tree: &Tree, tiles: &[Tile], w_pt: f64, h_pt: f64, scale: f32) -> Raster {
+    rasterize_marked(tree, tiles, w_pt, h_pt, scale, &|_| false)
+}
+
+/// Like [`rasterize`], but tiles whose node index satisfies `marked` are painted red (used to
+/// mark deleted entries on the map without rescanning). Descendant tiles are expected to be
+/// marked by the caller as well when a deleted folder is involved.
+pub fn rasterize_marked(
+    tree: &Tree,
+    tiles: &[Tile],
+    w_pt: f64,
+    h_pt: f64,
+    scale: f32,
+    marked: &dyn Fn(u32) -> bool,
+) -> Raster {
     let pw = ((w_pt * scale as f64).round() as u32).max(1);
     let ph = ((h_pt * scale as f64).round() as u32).max(1);
     let mut rgba = vec![0u8; pw as usize * ph as usize * 4];
@@ -343,7 +357,15 @@ pub fn rasterize(tree: &Tree, tiles: &[Tile], w_pt: f64, h_pt: f64, scale: f32) 
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        let [r8, g8, b8] = tile_rgb(tree, tile);
+        let [r8, g8, b8] = if marked(tile.node) {
+            if tree.node(tile.node).is_dir {
+                [146, 30, 30]
+            } else {
+                [222, 54, 48]
+            }
+        } else {
+            tile_rgb(tree, tile)
+        };
         fill_rect(&mut rgba, pw, x0, y0, x1, y1, [r8, g8, b8, 255]);
     }
     // Folder header bands: blend rgba(8,10,14,0.34) over the painted tiles.
@@ -545,6 +567,29 @@ mod tests {
         assert!(banded[0] < plain[0] || banded[1] < plain[1]);
     }
 
+    #[test]
+    fn rasterize_marked_recolors_marked_tile() {
+        let t = tiny_tree();
+        let tiles = layout(&t, 0, 120.0, 80.0, &LayoutOptions::default());
+        let leaf = tiles
+            .iter()
+            .find(|tile| !tile.subdivided && tile.rect.w > 8.0 && tile.rect.h > 8.0)
+            .expect("a leaf tile");
+        let node = leaf.node;
+        let normal = rasterize(&t, &tiles, 120.0, 80.0, 1.0);
+        let marked = rasterize_marked(&t, &tiles, 120.0, 80.0, 1.0, &|n| n == node);
+        let x = (leaf.rect.x + leaf.rect.w * 0.5) as usize;
+        let y = (leaf.rect.y + leaf.rect.h * 0.5) as usize;
+        let at = (y * normal.width_px as usize + x) * 4;
+        let normal_px = &normal.rgba[at..at + 4];
+        let marked_px = &marked.rgba[at..at + 4];
+        assert_ne!(normal_px, marked_px, "marked tile is repainted red");
+        assert!(
+            marked_px[0] > 120 && marked_px[1] < 90,
+            "expected red fill, got {marked_px:?}"
+        );
+        assert_eq!(normal.rgba.len(), marked.rgba.len());
+    }
     #[test]
     fn hit_test_picks_deepest_tile() {
         let t = tiny_tree();
