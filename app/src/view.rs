@@ -6,8 +6,8 @@ use std::borrow::Cow;
 
 use rune::tok::type_;
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, GrowthSpec, Icon, Phase, PointerEvent,
-    PointerPress, ScrollSpec, Side, TextStyle, Transition, Tx, col, el, icon, row, text,
+    Align, Color, Cursor, Cx, Drag, El, FileDialogOptions, GrowthSpec, Icon, Mods, Phase,
+    PointerEvent, PointerPress, ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text,
     text_input,
 };
 use saffron_engine::SortKey;
@@ -15,7 +15,7 @@ use saffron_engine::treemap;
 
 use crate::icons;
 use crate::state::{
-    Basis, DepthMode, FileSort, MapLabel, RowKind, ScanSource, State, ViewMode, row_key,
+    Basis, DepthMode, FileSort, MapLabel, Row, RowKind, ScanSource, State, ViewMode, row_key,
 };
 use crate::update::{self, UpdateStatus};
 use crate::util::*;
@@ -991,10 +991,10 @@ fn tree_pane(s: &State) -> El {
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
-            s.rows.len(),
+            s.display_len(),
             ROW_H,
-            |s: &State, i| Cow::Owned(row_key(&s.rows[i])),
-            tree_row,
+            |s: &State, i| Cow::Owned(row_key(&s.display_row(i).0)),
+            animated_tree_row,
         );
     let viewport = col()
         .key("tree-viewport")
@@ -1193,7 +1193,7 @@ fn file_row(s: &State, i: usize) -> El {
         return el().w_full().h(ROW_H);
     };
     let node = tree.node(id);
-    let selected = s.selected == id && !s.selected_group;
+    let selected = s.is_file_highlighted(id);
     let hidden = crate::state::node_hidden(node);
     let deleted = s.is_deleted(id);
     let bg = if selected { SEL } else { PANEL };
@@ -1295,7 +1295,7 @@ fn file_row(s: &State, i: usize) -> El {
         .px(6.0)
         .child(text(pct).font(small_style()).color(secondary).truncate());
 
-    row()
+    let shell = row()
         .w_full()
         .h(ROW_H)
         .items_center()
@@ -1303,8 +1303,11 @@ fn file_row(s: &State, i: usize) -> El {
         .hover_fill(hover_bg)
         .on_press(move |s: &mut State, tx: &mut Tx| s.select_file_list(id, tx))
         .on_double_press(move |s: &mut State, tx: &mut Tx| {
-            s.reveal_node(id, tx);
-        })
+            if tx.mods().is_empty() {
+                s.reveal_node(id, tx);
+            }
+        });
+    selectable(shell, id, false)
         .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
             s.open_context_menu(id, p.x, p.y)
         })
@@ -1320,6 +1323,19 @@ fn file_row(s: &State, i: usize) -> El {
             secondary,
         ))
         .child(num_cell(COL_ATTR, attr.to_string(), secondary))
+}
+
+/// Ctrl-click, Shift-click and Ctrl+Shift-click multi-selection.
+fn selectable(row: El, id: u32, group: bool) -> El {
+    row.on_press_with(Mods::CMD, move |s: &mut State| {
+        s.click_select(id, group, true, false)
+    })
+    .on_press_with(Mods::SHIFT, move |s: &mut State| {
+        s.click_select(id, group, false, true)
+    })
+    .on_press_with(Mods::CMD | Mods::SHIFT, move |s: &mut State| {
+        s.click_select(id, group, true, true)
+    })
 }
 
 fn num_cell(width: f32, value: String, color: Color) -> El {
@@ -1367,8 +1383,20 @@ fn is_drive_root_name(name: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-fn tree_row(s: &State, i: usize) -> El {
-    let r = s.rows[i];
+/// A row clipped to its current height while unfolding or folding: its bottom edge stays
+/// visible, so entries slide out from under their folder and back into it. The wrapper is
+/// always present so a row keeps its identity when the animation ends.
+fn animated_tree_row(s: &State, i: usize) -> El {
+    let (r, frac) = s.display_row(i);
+    col()
+        .w_full()
+        .h(ROW_H * frac)
+        .clip_y()
+        .justify_end()
+        .child(tree_row(s, r).key("cells"))
+}
+
+fn tree_row(s: &State, r: Row) -> El {
     let Some(tree) = &s.tree else {
         return el().w_full().h(ROW_H);
     };
@@ -1383,7 +1411,7 @@ fn tree_row(s: &State, i: usize) -> El {
     } else {
         crate::state::LooseStats::default()
     };
-    let selected = s.is_row_selected(&r);
+    let selected = s.is_row_highlighted(&r);
     let hidden = crate::state::node_hidden(node);
     let deleted = s.is_deleted(r.node);
     let bg = if selected { SEL } else { PANEL };
@@ -1626,14 +1654,17 @@ fn tree_row(s: &State, i: usize) -> El {
         .h(ROW_H)
         .items_center()
         .fill(bg)
-        .hover_fill(hover_bg)
-        .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()));
+        .hover_fill(hover_bg);
     let shell = match r.kind {
         RowKind::Dir => {
             let id = r.node;
             shell
                 .on_press(move |s: &mut State, tx: &mut Tx| s.select_node(id, tx))
-                .on_double_press(move |s: &mut State| s.toggle_dir(id))
+                .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                    if tx.mods().is_empty() {
+                        s.toggle_dir(id);
+                    }
+                })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                     s.open_context_menu(id, p.x, p.y)
                 })
@@ -1650,13 +1681,17 @@ fn tree_row(s: &State, i: usize) -> El {
             let id = r.node;
             shell
                 .on_press(move |s: &mut State, tx: &mut Tx| s.select_group(id, tx))
-                .on_double_press(move |s: &mut State| s.toggle_files(id))
+                .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                    if tx.mods().is_empty() {
+                        s.toggle_files(id);
+                    }
+                })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                     s.open_context_menu(id, p.x, p.y)
                 })
         }
     };
-    shell
+    selectable(shell, r.node, r.kind == RowKind::FilesGroup)
         .child(name_cell)
         .child(pct_cell(share, pct, selected))
         .child(num_cell(COL_SIZE, fmt_bytes(display_size), primary))
@@ -1799,14 +1834,26 @@ fn map_element(s: &State) -> El {
                     .border(1.0, Color::WHITE.alpha(0.55)),
             );
         }
-        if let Some(t) = s.sel_tile.and_then(|i| s.tiles.get(i)) {
-            let r = t.rect;
-            m = m.child(
-                el().key("selection-overlay")
+        let outline = |i: usize, key: String| {
+            s.tiles.get(i).map(|t| {
+                let r = t.rect;
+                el().key(key)
                     .absolute(r.x as f32, r.y as f32)
                     .size((r.w as f32).max(1.0), (r.h as f32).max(1.0))
-                    .border(2.0, Color::WHITE),
-            );
+                    .border(2.0, Color::WHITE)
+            })
+        };
+        if let Some(multi) = &s.multi {
+            for i in multi.iter().filter_map(|&id| s.tile_for_node(id)).take(500) {
+                if let Some(o) = outline(i, format!("selection-{i}")) {
+                    m = m.child(o);
+                }
+            }
+        } else if let Some(o) = s
+            .sel_tile
+            .and_then(|i| outline(i, "selection-overlay".into()))
+        {
+            m = m.child(o);
         }
         if let Some(tip) = map_tooltip(s) {
             m = m.child(tip);
@@ -2095,7 +2142,21 @@ fn footer(s: &State) -> El {
                 fmt_compact(n.dirs),
                 fmt_bytes(n.size)
             );
-            if s.selected != s.cur_folder {
+            if let Some(multi) = &s.multi {
+                let (size, allocated) =
+                    s.selection_roots()
+                        .iter()
+                        .fold((0u64, 0u64), |(size, allocated), &id| {
+                            let n = t.node(id);
+                            (size + n.size, allocated + n.allocated)
+                        });
+                text.push_str(&format!(
+                    "   |   {} selected — {} ({} allocated)",
+                    fmt_thousands(multi.len() as u64),
+                    fmt_bytes(size),
+                    fmt_bytes(allocated)
+                ));
+            } else if s.selected != s.cur_folder {
                 let sel = t.node(s.selected);
                 text.push_str(&format!(
                     "   |   {} — {} ({} allocated)",
@@ -2408,7 +2469,12 @@ fn context_menu(s: &State) -> Option<El> {
             &icons::TRASH,
             "Delete",
             move |s, _tx| {
-                if !s.request_delete_node(id, false) {
+                let asked = if s.multi.as_ref().is_some_and(|m| m.contains(&id)) {
+                    s.request_delete_selection(false)
+                } else {
+                    s.request_delete_node(id, false)
+                };
+                if !asked {
                     s.close_context_menu();
                 }
             },
@@ -2559,17 +2625,36 @@ fn destructive_button(key: &str, label: &str) -> El {
 fn delete_confirm_dialog(s: &State) -> Option<El> {
     let c = s.confirm_delete.as_ref()?;
     let trash = trash_label();
-    let title = if c.permanent {
+    let count = c.more.len() + 1;
+    let mut title = if c.permanent {
         "Delete permanently?".to_string()
     } else {
         format!("Move to {trash}?")
     };
-    let message = match (c.permanent, c.is_dir) {
+    let mut message = match (c.permanent, c.is_dir) {
         (true, true) => "Delete this folder and everything inside it?".to_string(),
         (true, false) => "Delete this file?".to_string(),
         (false, true) => format!("Move this folder and its contents to the {trash}?"),
         (false, false) => format!("Move this file to the {trash}?"),
     };
+    if count > 1 {
+        let folders = c.more.iter().filter(|i| i.is_dir).count() + usize::from(c.is_dir);
+        let contents = match folders {
+            0 => "",
+            1 => " (including a folder and everything inside it)",
+            _ => " (including folders and everything inside them)",
+        };
+        title = if c.permanent {
+            format!("Delete {count} items permanently?")
+        } else {
+            format!("Move {count} items to {trash}?")
+        };
+        message = if c.permanent {
+            format!("Delete these {count} items{contents}?")
+        } else {
+            format!("Move these {count} items to the {trash}{contents}?")
+        };
+    }
     let ic = if c.is_dir {
         &icons::FOLDER
     } else {
@@ -2611,7 +2696,7 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
                 .on_press(|s: &mut State| s.close_delete_confirm()),
         );
 
-    let path_box = col()
+    let mut path_box = col()
         .key("delete-path")
         .w_full()
         .padding(10.0)
@@ -2619,8 +2704,23 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .radius(4.0)
         .fill(PANEL2)
         .border(1.0, DIVIDER)
-        .child(text("Full path").font(small_style()).color(DIM))
+        .child(
+            text(if count > 1 { "Full paths" } else { "Full path" })
+                .font(small_style())
+                .color(DIM),
+        )
         .child(text(c.path.clone()).font(body_style()).color(TEXT));
+    const LISTED: usize = 8;
+    for item in c.more.iter().take(LISTED - 1) {
+        path_box = path_box.child(text(item.path.clone()).font(body_style()).color(TEXT));
+    }
+    if count > LISTED {
+        path_box = path_box.child(
+            text(format!("…and {} more", count - LISTED))
+                .font(small_style())
+                .color(DIM),
+        );
+    }
 
     let mut body = col()
         .w_full()
@@ -2931,9 +3031,37 @@ fn scanning_overlay(s: &State) -> El {
             .radius(4.0)
             .fill(rgb(0xf0c04a))
     };
+    let finalizing = has_total && snap.io_bytes >= snap.total_io_bytes;
+    let mut track = el()
+        .key("scan-progress-track")
+        .w(track_w)
+        .h(8.0)
+        .radius(4.0)
+        .fill(PANEL3)
+        .clip_rounded(4.0)
+        .child(fill);
+    if finalizing {
+        // The read is done but the tree is still being built: sweep a highlight across the
+        // full bar so the window visibly keeps working.
+        let seg = 120.0f32;
+        let x = (s.now * 0.9 + 0.35).fract() as f32 * (track_w + seg) - seg;
+        for (i, (inset, alpha)) in [(0.0, 0.35), (22.0, 0.4), (44.0, 0.55)]
+            .into_iter()
+            .enumerate()
+        {
+            track = track.child(
+                el().key(format!("scan-progress-sweep-{i}"))
+                    .absolute(x + inset, 0.0)
+                    .w(seg - 2.0 * inset)
+                    .h(8.0)
+                    .radius(4.0)
+                    .fill(Color::WHITE.alpha(alpha)),
+            );
+        }
+    }
     let progress_text = if has_total {
         let pct = (frac * 100.0).round() as u32;
-        if snap.io_bytes >= snap.total_io_bytes {
+        if finalizing {
             format!(
                 "Finalizing scan · {pct}% · {} read",
                 fmt_bytes(snap.io_bytes)
@@ -2972,14 +3100,7 @@ fn scanning_overlay(s: &State) -> El {
                         .color(TEXT),
                 )
                 .child(text(stats).font(body_style()).color(DIM))
-                .child(
-                    el().key("scan-progress-track")
-                        .w(track_w)
-                        .h(8.0)
-                        .radius(4.0)
-                        .fill(PANEL3)
-                        .child(fill),
-                )
+                .child(track)
                 .child(text(progress_text).font(small_style()).color(DIM))
                 .child(
                     row().w_full().justify_end().child(

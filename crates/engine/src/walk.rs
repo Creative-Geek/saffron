@@ -38,7 +38,27 @@ impl Default for WalkOptions {
 pub struct WalkOutput {
     pub tree: Tree,
     pub errors: u64,
+    /// Paths behind the first [`NOTE_LIMIT`] errors.
+    pub unreadable: Vec<String>,
+    /// Other filesystems mounted below the root that `one_file_system` left out.
+    pub skipped_mounts: Vec<String>,
     pub cancelled: bool,
+}
+
+/// Most paths kept in each of [`WalkOutput::unreadable`] and [`WalkOutput::skipped_mounts`].
+pub const NOTE_LIMIT: usize = 200;
+
+fn note(list: &std::sync::Mutex<Vec<String>>, path: impl FnOnce() -> String) {
+    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+    if list.len() < NOTE_LIMIT {
+        list.push(path());
+    }
+}
+
+fn take_notes(list: std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    let mut list = list.into_inner().unwrap_or_else(|e| e.into_inner());
+    list.sort_unstable();
+    list
 }
 
 /// Walk `root` (a directory) and build a [`Tree`].
@@ -106,7 +126,7 @@ mod linux {
 
     use rayon::prelude::*;
 
-    use super::{Entry, WalkOptions, WalkOutput, finish_tree, root_entry};
+    use super::{Entry, WalkOptions, WalkOutput, finish_tree, note, root_entry, take_notes};
     use crate::progress::{CancelToken, Progress};
     use crate::tree::{Node, unix_to_filetime};
 
@@ -169,6 +189,37 @@ mod linux {
         }
     }
 
+    /// A directory's path as a chain of names on the recursion stack, only joined into a
+    /// string when something has to be reported.
+    struct Chain<'a> {
+        parent: Option<&'a Chain<'a>>,
+        name: &'a [u8],
+    }
+
+    impl Chain<'_> {
+        fn path(&self) -> String {
+            let mut parts = vec![self.name];
+            let mut cur = self.parent;
+            while let Some(c) = cur {
+                parts.push(c.name);
+                cur = c.parent;
+            }
+            let mut out = std::path::PathBuf::new();
+            for part in parts.iter().rev() {
+                out.push(std::ffi::OsStr::from_bytes(part));
+            }
+            out.to_string_lossy().into_owned()
+        }
+
+        fn join(&self, name: &[u8]) -> String {
+            Chain {
+                parent: Some(self),
+                name,
+            }
+            .path()
+        }
+    }
+
     struct SharedCtx<'a> {
         opts: &'a WalkOptions,
         cancel: &'a CancelToken,
@@ -176,6 +227,8 @@ mod linux {
         errors: std::sync::atomic::AtomicU64,
         root_dev: u64,
         seen: Mutex<HashSet<(u64, u64)>>,
+        unreadable: Mutex<Vec<String>>,
+        skipped_mounts: Mutex<Vec<String>>,
     }
 
     impl SharedCtx<'_> {
@@ -225,22 +278,30 @@ mod linux {
             errors: std::sync::atomic::AtomicU64::new(0),
             root_dev: root_st.dev,
             seen: Mutex::new(HashSet::new()),
+            unreadable: Mutex::new(Vec::new()),
+            skipped_mounts: Mutex::new(Vec::new()),
         };
         let mut root_node = Node::new(root.to_string_lossy().into_owned(), true);
         root_node.modified = unix_to_filetime(root_st.mtime_sec, root_st.mtime_nsec);
         root_node.attributes = 0x10;
         root_node.link_count = root_st.nlink.min(u16::MAX as u64) as u16;
-        let children = read_dir_fd(&ctx, root_fd.as_raw_fd(), 0);
+        let here = Chain {
+            parent: None,
+            name: root.as_os_str().as_bytes(),
+        };
+        let children = read_dir_fd(&ctx, root_fd.as_raw_fd(), 0, &here);
         drop(root_fd);
         let tree = finish_tree(root_entry(root_node, children));
         Ok(WalkOutput {
             tree,
             errors: ctx.errors.load(Ordering::Relaxed),
+            unreadable: take_notes(ctx.unreadable),
+            skipped_mounts: take_notes(ctx.skipped_mounts),
             cancelled: cancel.is_cancelled(),
         })
     }
 
-    fn read_dir_fd(ctx: &SharedCtx<'_>, dir_fd: RawFd, depth: usize) -> Vec<Entry> {
+    fn read_dir_fd(ctx: &SharedCtx<'_>, dir_fd: RawFd, depth: usize, here: &Chain) -> Vec<Entry> {
         if ctx.cancel.is_cancelled() || ctx.opts.max_depth.is_some_and(|m| depth >= m) {
             return Vec::new();
         }
@@ -269,6 +330,7 @@ mod linux {
                     continue;
                 }
                 ctx.bump_error();
+                note(&ctx.unreadable, || here.path());
                 break;
             }
             if n == 0 {
@@ -299,11 +361,16 @@ mod linux {
                 if has_nul && !name.is_empty() && name != b"." && name != b".." {
                     let ptr = name_area.as_ptr() as *const libc::c_char;
                     match statx_at(dir_fd, ptr, libc::AT_SYMLINK_NOFOLLOW) {
-                        Err(_) => ctx.bump_error(),
+                        Err(_) => {
+                            ctx.bump_error();
+                            note(&ctx.unreadable, || here.join(name));
+                        }
                         Ok(st) => {
                             let ftype = st.mode & libc::S_IFMT as u16;
                             if ftype == libc::S_IFDIR as u16 {
-                                if !(ctx.opts.one_file_system && st.dev != ctx.root_dev) {
+                                if ctx.opts.one_file_system && st.dev != ctx.root_dev {
+                                    note(&ctx.skipped_mounts, || here.join(name));
+                                } else {
                                     let mut node =
                                         Node::new(String::from_utf8_lossy(name).into_owned(), true);
                                     node.modified = unix_to_filetime(st.mtime_sec, st.mtime_nsec);
@@ -388,12 +455,18 @@ mod linux {
                     }
                     match open_dir_at(dir_fd, &cname) {
                         Ok(child_fd) => {
-                            let children = read_dir_fd(ctx, child_fd.as_raw_fd(), depth + 1);
+                            let child = Chain {
+                                parent: Some(here),
+                                name: cname.to_bytes(),
+                            };
+                            let children =
+                                read_dir_fd(ctx, child_fd.as_raw_fd(), depth + 1, &child);
                             Entry { node, children }
                         }
                         Err(_) => {
                             // Keep the directory node (like Explorer) with no children.
                             ctx.bump_error();
+                            note(&ctx.unreadable, || here.join(cname.to_bytes()));
                             Entry {
                                 node,
                                 children: Vec::new(),
@@ -414,13 +487,12 @@ mod portable {
     use std::fs;
     use std::io;
     use std::path::Path;
-    #[cfg(unix)]
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use rayon::prelude::*;
 
-    use super::{Entry, WalkOptions, WalkOutput, finish_tree, root_entry};
+    use super::{Entry, WalkOptions, WalkOutput, finish_tree, note, root_entry, take_notes};
     use crate::progress::{CancelToken, Progress};
     use crate::tree::Node;
     #[cfg(unix)]
@@ -445,6 +517,9 @@ mod portable {
         root_dev: u64,
         #[cfg(unix)]
         seen_inodes: Mutex<std::collections::HashSet<(u64, u64)>>,
+        unreadable: Mutex<Vec<String>>,
+        #[cfg(unix)]
+        skipped_mounts: Mutex<Vec<String>>,
     }
 
     impl Ctx<'_> {
@@ -486,6 +561,9 @@ mod portable {
             root_dev: std::os::unix::fs::MetadataExt::dev(&meta),
             #[cfg(unix)]
             seen_inodes: Mutex::new(std::collections::HashSet::new()),
+            unreadable: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            skipped_mounts: Mutex::new(Vec::new()),
         };
         let mut root_node = Node::new(root.to_string_lossy().into_owned(), true);
         fill_metadata(&ctx, &mut root_node, &meta);
@@ -494,6 +572,11 @@ mod portable {
         Ok(WalkOutput {
             tree,
             errors: ctx.errors.load(Ordering::Relaxed),
+            unreadable: take_notes(ctx.unreadable),
+            #[cfg(unix)]
+            skipped_mounts: take_notes(ctx.skipped_mounts),
+            #[cfg(not(unix))]
+            skipped_mounts: Vec::new(),
             cancelled: cancel.is_cancelled(),
         })
     }
@@ -506,6 +589,7 @@ mod portable {
             Ok(it) => it,
             Err(_) => {
                 ctx.bump_error();
+                note(&ctx.unreadable, || dir.to_string_lossy().into_owned());
                 return Vec::new();
             }
         };
@@ -530,6 +614,9 @@ mod portable {
             }
             let Ok(meta) = item.metadata() else {
                 ctx.bump_error();
+                note(&ctx.unreadable, || {
+                    item.path().to_string_lossy().into_owned()
+                });
                 continue;
             };
             let is_dir = ft.is_dir();
@@ -540,6 +627,10 @@ mod portable {
             fill_metadata(ctx, &mut node, &meta);
             if is_dir {
                 if skip_dir(ctx, &meta) {
+                    #[cfg(unix)]
+                    note(&ctx.skipped_mounts, || {
+                        item.path().to_string_lossy().into_owned()
+                    });
                     continue;
                 }
                 dirs.push((item.path(), node));

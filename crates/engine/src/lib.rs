@@ -6,6 +6,7 @@
 //! treemap layout. No GUI framework types live here.
 
 pub mod csv;
+pub mod disk;
 pub mod ntfs;
 pub mod progress;
 pub mod query;
@@ -78,6 +79,10 @@ pub struct Scan {
     pub elapsed: Duration,
     /// Directories/files that could not be read (walk) or corrupt/unsupported MFT records.
     pub errors: u64,
+    /// Paths behind the walk errors (first [`walk::NOTE_LIMIT`]; empty for MFT scans).
+    pub unreadable: Vec<String>,
+    /// Mounted filesystems below the root that the walk left out.
+    pub skipped_mounts: Vec<String>,
     /// True when [`ScanOptions::cancel`] interrupted the scan; the tree is partial but valid.
     pub cancelled: bool,
     /// Why the MFT path was not taken when `Method::Auto` fell back to walking.
@@ -121,6 +126,8 @@ pub fn scan(path: impl AsRef<Path>, opts: &ScanOptions) -> io::Result<Scan> {
                         method: MethodUsed::Mft,
                         elapsed: start.elapsed(),
                         errors: stats.records_corrupt,
+                        unreadable: Vec::new(),
+                        skipped_mounts: Vec::new(),
                         cancelled,
                         fallback_reason: None,
                         mft: Some(stats),
@@ -141,6 +148,8 @@ pub fn scan(path: impl AsRef<Path>, opts: &ScanOptions) -> io::Result<Scan> {
         method: MethodUsed::Walk,
         elapsed: start.elapsed(),
         errors: out.errors,
+        unreadable: out.unreadable,
+        skipped_mounts: out.skipped_mounts,
         cancelled: out.cancelled || opts.cancel.is_cancelled(),
         fallback_reason,
         mft: None,
@@ -243,6 +252,8 @@ pub fn load_mft(path: impl AsRef<Path>, root_name: &str, opts: &ScanOptions) -> 
         method: MethodUsed::MftFile,
         elapsed: start.elapsed(),
         errors: stats.records_corrupt,
+        unreadable: Vec::new(),
+        skipped_mounts: Vec::new(),
         cancelled,
         fallback_reason: None,
         mft: Some(stats),
@@ -273,6 +284,8 @@ pub fn load_mft_image(
         method: MethodUsed::MftFile,
         elapsed: start.elapsed(),
         errors: stats.records_corrupt,
+        unreadable: Vec::new(),
+        skipped_mounts: Vec::new(),
         cancelled,
         fallback_reason: None,
         mft: Some(stats),

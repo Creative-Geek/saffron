@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, Runtime};
 use saffron_engine::{CancelToken, Method, Node, ScanOptions, Tree};
 
 use crate::state::{Basis, DepthMode, FileSort, RowKind, ScanSource, State, ViewMode};
@@ -1677,9 +1677,9 @@ fn check_for_updates_dialog_shows_available_up_to_date_and_error_states() {
     // A newer release result becomes Available again.
     rt.update(|s, _| {
         s.apply_update_result(Ok(crate::update::ReleaseInfo {
-            tag: "v1.2.0".into(),
-            url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.2.0".into(),
-            name: "Saffron v1.2.0".into(),
+            tag: "v99.0.0".into(),
+            url: "https://github.com/Creative-Geek/saffron/releases/tag/v99.0.0".into(),
+            name: "Saffron v99.0.0".into(),
         }))
     });
     pump(&mut rt, 1);
@@ -1784,4 +1784,156 @@ fn release_perf_on_usr() {
         click_times.last().copied().unwrap_or(0.0),
         paint[paint.len() / 2]
     );
+}
+
+fn click_with(rt: &mut Runtime<State>, key: &str, mods: Mods) {
+    rt.physical_input(PhysicalInput::Modifiers(mods));
+    rt.click(key);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    // Past the double-click window so consecutive clicks stay separate.
+    rt.frame(0.6);
+    pump(rt, 2);
+}
+
+fn highlighted(rt: &Runtime<State>) -> Vec<String> {
+    let tree = rt.state.tree.as_ref().unwrap();
+    let mut names: Vec<String> = rt
+        .state
+        .rows
+        .iter()
+        .filter(|r| rt.state.is_row_highlighted(r))
+        .map(|r| tree.node(r.node).name.to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+fn make_flat_dir() -> TempDir {
+    let dir = TempDir::new("flat");
+    for (i, name) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+        fs::write(dir.path().join(name), vec![0u8; 50_000 - i * 5_000]).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn ctrl_and_shift_clicks_select_files_and_ranges() {
+    let dir = make_flat_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+    let row = |name: &str| format!("row-f-{}", tree.find(name).unwrap());
+    rt.click(&format!("files-exp-{}", tree.root));
+    rt.frame(0.6);
+    pump(&mut rt, 2);
+
+    // File, then Ctrl+file, Ctrl+Shift+range, Ctrl+file.
+    click_with(&mut rt, &row("a"), Mods::NONE);
+    assert_eq!(highlighted(&rt), ["a"]);
+    click_with(&mut rt, &row("c"), Mods::CTRL);
+    assert_eq!(highlighted(&rt), ["a", "c"]);
+    click_with(&mut rt, &row("d"), Mods::CTRL | Mods::SHIFT);
+    assert_eq!(highlighted(&rt), ["a", "c", "d"]);
+    click_with(&mut rt, &row("a"), Mods::CTRL);
+    assert_eq!(highlighted(&rt), ["c", "d"]);
+
+    // Shift replaces the selection with a range from the last Ctrl/plain click.
+    click_with(&mut rt, &row("c"), Mods::SHIFT);
+    assert_eq!(highlighted(&rt), ["a", "b", "c"]);
+    click_with(&mut rt, &row("e"), Mods::SHIFT);
+    assert_eq!(highlighted(&rt), ["a", "b", "c", "d", "e"]);
+    click_with(&mut rt, &row("b"), Mods::NONE);
+    assert_eq!(highlighted(&rt), ["b"]);
+    assert!(rt.state.multi.is_none());
+
+    // Shift+arrows stretch from the anchor.
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::SHIFT,
+    });
+    pump(&mut rt, 2);
+    assert_eq!(highlighted(&rt), ["b", "c"]);
+
+    // Folding the files group drops the hidden entries from the selection.
+    rt.state.toggle_files(tree.root);
+    assert!(highlighted(&rt).is_empty());
+    assert!(!rt.state.request_delete(false));
+
+    // The flat File View follows the same rules.
+    rt.state.set_view_mode(ViewMode::Files);
+    for _ in 0..200 {
+        rt.frame(DT);
+        if rt.state.file_ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pump(&mut rt, 2);
+    let frow = |name: &str| format!("frow-{}", tree.find(name).unwrap());
+    click_with(&mut rt, &frow("a"), Mods::NONE);
+    click_with(&mut rt, &frow("c"), Mods::CTRL);
+    click_with(&mut rt, &frow("e"), Mods::CTRL | Mods::SHIFT);
+    assert_eq!(rt.state.selection_roots().len(), 4);
+
+    // One confirmation deletes every selected file, and only those.
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::SHIFT,
+    });
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.confirm_delete.as_ref().unwrap().more.len(), 3);
+    rt.click("delete-confirm");
+    pump(&mut rt, 2);
+    for (name, kept) in [
+        ("a", false),
+        ("b", true),
+        ("c", false),
+        ("d", false),
+        ("e", false),
+    ] {
+        assert_eq!(dir.path().join(name).exists(), kept, "{name}");
+    }
+}
+
+#[test]
+fn folders_unfold_downwards_and_fold_back() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let alpha = rt.state.tree.as_ref().unwrap().find("Alpha").unwrap();
+    let below = |rt: &Runtime<State>| {
+        let key = format!(
+            "row-d-{}",
+            rt.state.tree.as_ref().unwrap().find("Beta").unwrap()
+        );
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap()
+            .rect[1]
+    };
+    let closed_y = below(&rt);
+    let closed_rows = rt.state.rows.len();
+
+    for opening in [true, false] {
+        rt.click(&format!("exp-{alpha}"));
+        let mut ys = Vec::new();
+        for _ in 0..16 {
+            rt.frame(DT);
+            ys.push(below(&rt));
+        }
+        println!("opening={opening}: {ys:?}");
+        assert!(rt.state.anim.is_none());
+        let steps_in_order = ys
+            .windows(2)
+            .all(|w| if opening { w[1] >= w[0] } else { w[1] <= w[0] });
+        assert!(steps_in_order, "rows below move one way: {ys:?}");
+        assert!(
+            ys.windows(2).filter(|w| w[0] != w[1]).count() >= 4,
+            "{ys:?}"
+        );
+        rt.frame(0.6);
+    }
+    assert_eq!(rt.state.rows.len(), closed_rows);
+    assert_eq!(below(&rt), closed_y);
 }

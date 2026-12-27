@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
 use saffron_engine::ProgressSnapshot;
 
-use state::State;
+use state::{RowKind, State};
 use util::{WIN_H, WIN_W};
 
 fn is_headless_run() -> bool {
@@ -116,7 +116,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let changed = s.tick(t);
     if s.scanning {
         // Keep the timer and progress counters updating smoothly while a large scan runs.
-        tx.wake_after(std::time::Duration::from_millis(50));
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    if s.anim.is_some() {
+        tx.wake_after(std::time::Duration::from_millis(16));
     }
     changed
 }
@@ -156,6 +159,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus("search", true);
             true
         }
+        Key::Down if ev.mods.shift => s.extend_selection(1, tx),
+        Key::Up if ev.mods.shift => s.extend_selection(-1, tx),
         Key::Down => s.move_cursor(1, tx),
         Key::Up => s.move_cursor(-1, tx),
         Key::Enter => s.activate_cursor(tx),
@@ -168,7 +173,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.close_search();
                 true
             } else {
-                false
+                s.multi.take().is_some()
             }
         }
         _ => false,
@@ -237,6 +242,31 @@ fn scene_scanning(s: &mut State) {
         elapsed_ms: 4_250.0,
         done: false,
     };
+}
+
+fn scene_finalizing(s: &mut State) {
+    scene_scanning(s);
+    s.progress_snapshot.io_bytes = s.progress_snapshot.total_io_bytes;
+}
+
+fn scene_selected(s: &mut State) {
+    scene_files(s);
+    let ids: Vec<u32> = s
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::File)
+        .map(|r| r.node)
+        .collect();
+    if ids.len() >= 5 {
+        s.click_select(ids[0], false, false, false);
+        s.click_select(ids[2], false, true, false);
+        s.click_select(ids[4], false, true, true);
+    }
+}
+
+fn scene_delete_many(s: &mut State) {
+    scene_selected(s);
+    let _ = s.request_delete(false);
 }
 
 fn scene_types_hidden(s: &mut State) {
@@ -398,6 +428,9 @@ fn app_spec() -> AppSpec<State> {
             ("properties", scene_properties),
             ("delete", scene_delete),
             ("deleted", scene_deleted),
+            ("selected", scene_selected),
+            ("delete-many", scene_delete_many),
+            ("finalizing", scene_finalizing),
             ("updates", scene_updates),
             ("update-available", scene_update_available),
             ("file-view", scene_file_view),

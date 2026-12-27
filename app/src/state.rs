@@ -161,8 +161,32 @@ impl ScanSource {
     }
 }
 
+/// Longest run of rows that unfolds/folds with an animation; longer blocks are only visible
+/// this far down the window anyway.
+const ANIM_MAX_ROWS: usize = 48;
+pub const ANIM_SECS: f64 = 0.18;
+
+/// A folder or files group unfolding (rows grow in) or folding (ghost rows shrink away).
+pub struct RowAnim {
+    /// Row index of the first animating row.
+    pub at: usize,
+    pub len: usize,
+    /// Rows already removed from `rows`, still drawn while they fold. Empty when unfolding.
+    pub ghosts: Vec<Row>,
+    started: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteItem {
+    pub node: u32,
+    pub path: String,
+    pub is_dir: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
+    /// Further entries of a multi-selection delete; the other fields describe the first.
+    pub more: Vec<DeleteItem>,
     pub node: u32,
     pub name: String,
     pub path: String,
@@ -254,6 +278,11 @@ pub struct State {
     pub cur_folder: u32,
     pub cursor: Option<usize>,
     pub rows: Vec<Row>,
+    /// Ctrl/Shift selection (files and folders). `None` means only `selected` is highlighted.
+    pub multi: Option<HashSet<u32>>,
+    /// Where a Shift range starts: the last entry picked without Shift.
+    anchor: Option<(u32, bool)>,
+    pub anim: Option<RowAnim>,
     pub sort_key: SortKey,
     pub sort_desc: bool,
 
@@ -387,6 +416,9 @@ impl State {
             cur_folder: 0,
             cursor: None,
             rows: Vec::new(),
+            multi: None,
+            anchor: None,
+            anim: None,
             sort_key: SortKey::Size,
             sort_desc: true,
             map_w: WIN_W - TYPES_W - 1.0,
@@ -741,6 +773,8 @@ impl State {
         self.properties_node = None;
         self.confirm_delete = None;
         self.deleted.clear();
+        self.multi = None;
+        self.anchor = None;
         self.selected_group = false;
         self.drives = drives::list_drives();
         let path = match &self.source {
@@ -786,6 +820,8 @@ impl State {
             method: MethodUsed::Walk,
             elapsed: Duration::ZERO,
             errors: 0,
+            unreadable: Vec::new(),
+            skipped_mounts: Vec::new(),
             cancelled: false,
             fallback_reason: None,
             mft: None,
@@ -903,6 +939,8 @@ impl State {
         self.properties_node = None;
         self.confirm_delete = None;
         self.deleted.clear();
+        self.multi = None;
+        self.anchor = None;
         self.selected_group = false;
         self.generation = self.generation.wrapping_add(1);
         let tree = Arc::new(scan.tree);
@@ -978,6 +1016,14 @@ impl State {
             && now > *until
         {
             self.toast = None;
+            changed = true;
+        }
+
+        if let Some(a) = &mut self.anim {
+            let start = *a.started.get_or_insert(now);
+            if now - start >= ANIM_SECS {
+                self.anim = None;
+            }
             changed = true;
         }
 
@@ -1310,6 +1356,9 @@ impl State {
     /// Switch between the folder tree and the flat File View. Entering File View collects
     /// every file once (on a worker thread in the window) and applies the current filter.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.view_mode != mode {
+            self.multi = None;
+        }
         if self.view_mode == mode {
             return;
         }
@@ -1421,6 +1470,10 @@ impl State {
         };
         self.sort_file_rows(&tree, &mut rows);
         self.file_rows = rows;
+        if let Some(multi) = &mut self.multi {
+            let visible: HashSet<u32> = self.file_rows.iter().copied().collect();
+            multi.retain(|id| visible.contains(id));
+        }
         self.sync_file_cursor();
         self.last_query = query;
     }
@@ -1469,6 +1522,8 @@ impl State {
     }
 
     pub fn select_file_row(&mut self, id: u32) {
+        self.multi = None;
+        self.anchor = Some((id, false));
         self.selected = id;
         self.selected_group = false;
         if let Some(tree) = &self.tree {
@@ -1527,7 +1582,86 @@ impl State {
         let mut rows = Vec::new();
         self.walk_rows(&tree, tree.root, 0, &mut rows);
         self.rows = rows;
+        self.anim = None;
+        // Never keep an entry selected (and deletable) once it is no longer on screen.
+        if let Some(multi) = &mut self.multi
+            && self.view_mode == ViewMode::Tree
+        {
+            let visible: HashSet<u32> = self
+                .rows
+                .iter()
+                .filter(|r| r.kind != RowKind::FilesGroup)
+                .map(|r| r.node)
+                .collect();
+            multi.retain(|id| visible.contains(id));
+        }
         self.sync_cursor();
+    }
+
+    /// Open or close a folder (or its files group) with the unfold/fold animation.
+    fn set_open(&mut self, id: u32, group: bool, open: bool) -> bool {
+        let set = if group {
+            &mut self.files_open
+        } else {
+            &mut self.expanded
+        };
+        let changed = if open {
+            set.insert(id)
+        } else {
+            set.remove(&id)
+        };
+        if !changed {
+            return false;
+        }
+        let old = self.rows.clone();
+        self.rebuild_rows();
+        let same = |a: &Row, b: &Row| a.node == b.node && a.kind == b.kind;
+        let at = old
+            .iter()
+            .zip(&self.rows)
+            .take_while(|(a, b)| same(a, b))
+            .count();
+        let len = old.len().abs_diff(self.rows.len()).min(ANIM_MAX_ROWS);
+        if len > 0 {
+            let ghosts = if open {
+                Vec::new()
+            } else {
+                old[at..at + len].to_vec()
+            };
+            self.anim = Some(RowAnim {
+                at,
+                len,
+                ghosts,
+                started: None,
+            });
+        }
+        true
+    }
+
+    /// Rows to draw, including ones still folding away.
+    pub fn display_len(&self) -> usize {
+        self.rows.len() + self.anim.as_ref().map_or(0, |a| a.ghosts.len())
+    }
+
+    /// Row at display index `i` and its current height as a fraction of a full row.
+    pub fn display_row(&self, i: usize) -> (Row, f32) {
+        let Some(a) = &self.anim else {
+            return (self.rows[i], 1.0);
+        };
+        let t = a.started.map_or(0.0, |start| {
+            ((self.now - start) / ANIM_SECS).clamp(0.0, 1.0)
+        });
+        let eased = (1.0 - (1.0 - t).powi(3)) as f32;
+        if a.ghosts.is_empty() {
+            let inside = i >= a.at && i < a.at + a.len;
+            (self.rows[i], if inside { eased } else { 1.0 })
+        } else if i < a.at {
+            (self.rows[i], 1.0)
+        } else if i < a.at + a.ghosts.len() {
+            (a.ghosts[i - a.at], 1.0 - eased)
+        } else {
+            (self.rows[i - a.ghosts.len()], 1.0)
+        }
     }
 
     fn walk_rows(&self, tree: &Tree, id: u32, depth: u16, out: &mut Vec<Row>) {
@@ -1626,6 +1760,8 @@ impl State {
             return;
         };
         let node = tree.node(id);
+        self.multi = None;
+        self.anchor = Some((id, group));
         self.selected = id;
         self.selected_group = group;
         if node.is_dir {
@@ -1653,6 +1789,122 @@ impl State {
         if let Some(key) = self.selected_row_key() {
             tx.scroll_into_view(key);
         }
+    }
+
+    /// Whether row `r` is drawn highlighted (`is_row_selected` is the keyboard focus).
+    pub fn is_row_highlighted(&self, r: &Row) -> bool {
+        match &self.multi {
+            Some(multi) => r.kind != RowKind::FilesGroup && multi.contains(&r.node),
+            None => self.is_row_selected(r),
+        }
+    }
+
+    pub fn is_file_highlighted(&self, id: u32) -> bool {
+        match &self.multi {
+            Some(multi) => multi.contains(&id),
+            None => self.selected == id && !self.selected_group,
+        }
+    }
+
+    fn current_selection(&self) -> HashSet<u32> {
+        match &self.multi {
+            Some(multi) => multi.clone(),
+            None => {
+                let root = self.tree.as_ref().map(|t| t.root);
+                (!self.selected_group && Some(self.selected) != root)
+                    .then_some(self.selected)
+                    .into_iter()
+                    .collect()
+            }
+        }
+    }
+
+    /// Selectable entries between `a` and `b` in the visible list, inclusive. `None` when
+    /// either end is no longer visible.
+    fn range(&self, a: (u32, bool), b: (u32, bool)) -> Option<Vec<u32>> {
+        let root = self.tree.as_ref()?.root;
+        if self.view_mode == ViewMode::Files {
+            let pos = |id| self.file_rows.iter().position(|&x| x == id);
+            let (i, j) = (pos(a.0)?, pos(b.0)?);
+            return Some(self.file_rows[i.min(j)..=i.max(j)].to_vec());
+        }
+        let pos = |(id, group): (u32, bool)| {
+            self.rows
+                .iter()
+                .position(|r| r.node == id && (r.kind == RowKind::FilesGroup) == group)
+        };
+        let (i, j) = (pos(a)?, pos(b)?);
+        Some(
+            self.rows[i.min(j)..=i.max(j)]
+                .iter()
+                .filter(|r| r.kind != RowKind::FilesGroup && r.node != root)
+                .map(|r| r.node)
+                .collect(),
+        )
+    }
+
+    fn focus_entry(&mut self, id: u32, group: bool) {
+        if self.view_mode == ViewMode::Files {
+            self.select_file_row(id);
+        } else {
+            self.select_entry(id, group);
+        }
+    }
+
+    /// Ctrl-click (`toggle`), Shift-click (`range`) or both, like a file manager.
+    pub fn click_select(&mut self, id: u32, group: bool, toggle: bool, range: bool) {
+        let mut set = if toggle {
+            self.current_selection()
+        } else {
+            HashSet::new()
+        };
+        let anchor = self.anchor.unwrap_or((self.selected, self.selected_group));
+        if range {
+            let Some(ids) = self.range(anchor, (id, group)) else {
+                self.focus_entry(id, group);
+                return;
+            };
+            set.extend(ids);
+            self.focus_entry(id, group);
+            self.anchor = Some(anchor);
+        } else {
+            let root = self.tree.as_ref().map(|t| t.root);
+            if group || Some(id) == root {
+                return;
+            }
+            if !set.remove(&id) {
+                set.insert(id);
+            }
+            self.focus_entry(id, group);
+        }
+        self.multi = Some(set);
+    }
+
+    /// Shift+Up/Down: move the cursor and stretch the selection from the anchor.
+    pub fn extend_selection(&mut self, delta: i32, tx: &mut rune::Tx) -> bool {
+        let anchor = self.anchor.unwrap_or((self.selected, self.selected_group));
+        if !self.move_cursor(delta, tx) {
+            return false;
+        }
+        if let Some(ids) = self.range(anchor, (self.selected, self.selected_group)) {
+            self.anchor = Some(anchor);
+            self.multi = Some(ids.into_iter().collect());
+        }
+        true
+    }
+
+    /// The multi-selection without entries already covered by a selected parent folder.
+    pub fn selection_roots(&self) -> Vec<u32> {
+        let (Some(tree), Some(multi)) = (&self.tree, &self.multi) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u32> = multi
+            .iter()
+            .copied()
+            .filter(|&id| id != tree.root && !tree.ancestors(id).iter().any(|a| multi.contains(a)))
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Single click on a loose-files group row: highlight only, no expansion.
@@ -1702,6 +1954,8 @@ impl State {
         } else if node.parent != NONE {
             self.cur_folder = node.parent;
         }
+        self.multi = None;
+        self.anchor = Some((id, false));
         self.selected = id;
         self.selected_group = false;
         self.rebuild_rows();
@@ -1716,17 +1970,13 @@ impl State {
         {
             return;
         }
-        if !self.expanded.remove(&id) {
-            self.expanded.insert(id);
-        }
-        self.rebuild_rows();
+        let open = !self.expanded.contains(&id);
+        self.set_open(id, false, open);
     }
 
     pub fn toggle_files(&mut self, id: u32) {
-        if !self.files_open.remove(&id) {
-            self.files_open.insert(id);
-        }
-        self.rebuild_rows();
+        let open = !self.files_open.contains(&id);
+        self.set_open(id, true, open);
     }
 
     pub fn set_sort(&mut self, key: SortKey) {
@@ -1751,6 +2001,8 @@ impl State {
     }
 
     fn apply_row_selection(&mut self, r: Row) {
+        self.multi = None;
+        self.anchor = Some((r.node, r.kind == RowKind::FilesGroup));
         self.selected = r.node;
         self.selected_group = r.kind == RowKind::FilesGroup;
         self.sel_tile = self.tile_for_node(r.node);
@@ -1836,8 +2088,8 @@ impl State {
             return true;
         }
         if self.selected_group {
-            if self.files_open.remove(&self.selected) {
-                self.rebuild_rows();
+            self.multi = None;
+            if self.set_open(self.selected, true, false) {
                 if let Some(key) = self.selected_row_key() {
                     tx.scroll_into_view(key);
                 }
@@ -1854,12 +2106,13 @@ impl State {
         let Some(tree) = self.tree.clone() else {
             return false;
         };
+        self.multi = None;
+        self.anchor = None;
         let sel = self.selected;
         let node = tree.node(sel);
         if node.is_dir {
             // Expanded highlighted folder: collapse it and stay on it.
-            if self.expanded.remove(&sel) {
-                self.rebuild_rows();
+            if self.set_open(sel, false, false) {
                 if let Some(key) = self.selected_row_key() {
                     tx.scroll_into_view(key);
                 }
@@ -1923,9 +2176,7 @@ impl State {
         match r.kind {
             RowKind::Dir => {
                 if !self.expanded.contains(&r.node) {
-                    self.expanded.insert(r.node);
-                    self.rebuild_rows();
-                    true
+                    self.set_open(r.node, false, true)
                 } else if let Some(next) = self
                     .rows
                     .iter()
@@ -1948,9 +2199,7 @@ impl State {
             }
             RowKind::FilesGroup => {
                 if !self.files_open.contains(&r.node) {
-                    self.files_open.insert(r.node);
-                    self.rebuild_rows();
-                    true
+                    self.set_open(r.node, true, true)
                 } else if let Some(next) = self
                     .rows
                     .get(idx + 1)
@@ -1987,10 +2236,7 @@ impl State {
         match r.kind {
             RowKind::Dir => {
                 self.select_entry(r.node, false);
-                if !self.expanded.contains(&r.node) {
-                    self.expanded.insert(r.node);
-                    self.rebuild_rows();
-                }
+                self.set_open(r.node, false, true);
                 if let Some(key) = self.selected_row_key() {
                     tx.scroll_into_view(key);
                 }
@@ -2102,10 +2348,41 @@ impl State {
     /// Ask for confirmation before deleting the highlighted folder/file. Delete moves to the
     /// recycle bin/trash; Shift+Delete deletes permanently. The dialog cites the full path.
     pub fn request_delete(&mut self, permanent: bool) -> bool {
+        if self.multi.is_some() {
+            return self.request_delete_selection(permanent);
+        }
         if self.selected_group {
             return false;
         }
         self.request_delete_node(self.selected, permanent)
+    }
+
+    /// One confirmation covering every entry of the multi-selection.
+    pub fn request_delete_selection(&mut self, permanent: bool) -> bool {
+        let mut ids = self.selection_roots();
+        ids.retain(|&id| !self.is_deleted(id));
+        let Some((&first, rest)) = ids.split_first() else {
+            return false;
+        };
+        if !self.request_delete_node(first, permanent) {
+            return false;
+        }
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        let more = rest
+            .iter()
+            .map(|&node| DeleteItem {
+                node,
+                path: tree.path(node),
+                is_dir: tree.node(node).is_dir,
+            })
+            .filter(|item| !item.path.is_empty())
+            .collect();
+        if let Some(c) = &mut self.confirm_delete {
+            c.more = more;
+        }
+        true
     }
 
     /// Ask for confirmation before deleting a specific node (tree selection, File View
@@ -2133,6 +2410,7 @@ impl State {
         self.context_menu = None;
         self.properties_node = None;
         self.confirm_delete = Some(DeleteConfirm {
+            more: Vec::new(),
             node,
             name: n.name.to_string(),
             path,
@@ -2150,36 +2428,62 @@ impl State {
         let Some(c) = self.confirm_delete.take() else {
             return;
         };
-        let res = if c.permanent {
-            crate::remove::delete_permanently(&c.path)
-        } else {
-            crate::remove::move_to_trash(&c.path)
-        };
-        match res {
-            Ok(()) => {
-                // Mark the entry deleted in place instead of rescanning the disk: the tree
-                // row is crossed out and its treemap tiles turn red until Scan refreshes.
-                self.deleted.insert(c.node);
-                self.refresh_map_marks();
-                let basic = if c.permanent {
-                    format!("Deleted: {}", c.path)
-                } else {
-                    format!("Moved to {}: {}", trash_label(), c.path)
-                };
-                self.toast = Some((format!("{basic} — press Scan to refresh"), self.now + 5.0));
-                crate::logging::log_line(
-                    "INFO",
-                    &format!("delete ok: path={} permanent={}", c.path, c.permanent),
-                );
-            }
-            Err(e) => {
-                crate::logging::log_line(
-                    "ERROR",
-                    &format!("delete failed: path={} error={e}", c.path),
-                );
-                self.toast = Some((format!("Delete failed: {e}"), self.now + 4.5));
+        let mut items = vec![DeleteItem {
+            node: c.node,
+            path: c.path.clone(),
+            is_dir: c.is_dir,
+        }];
+        items.extend(c.more);
+        let total = items.len();
+        let mut done = Vec::new();
+        let mut error = None;
+        for item in items {
+            let res = if c.permanent {
+                crate::remove::delete_permanently(&item.path)
+            } else {
+                crate::remove::move_to_trash(&item.path)
+            };
+            match res {
+                Ok(()) => {
+                    crate::logging::log_line(
+                        "INFO",
+                        &format!("delete ok: path={} permanent={}", item.path, c.permanent),
+                    );
+                    done.push(item);
+                }
+                Err(e) => {
+                    crate::logging::log_line(
+                        "ERROR",
+                        &format!("delete failed: path={} error={e}", item.path),
+                    );
+                    error.get_or_insert(e);
+                }
             }
         }
+        // Mark entries deleted in place instead of rescanning the disk: the tree rows are
+        // crossed out and their treemap tiles turn red until Scan refreshes.
+        self.deleted.extend(done.iter().map(|item| item.node));
+        if !done.is_empty() {
+            self.refresh_map_marks();
+        }
+        let action = if c.permanent {
+            "Deleted".to_string()
+        } else {
+            format!("Moved to {}", trash_label())
+        };
+        let (message, secs) = match error {
+            Some(e) if total == 1 => (format!("Delete failed: {e}"), 4.5),
+            Some(e) => (
+                format!("{action}: {} of {total} items. Failed: {e}", done.len()),
+                8.0,
+            ),
+            None if total == 1 => (format!("{action}: {} — press Scan to refresh", c.path), 5.0),
+            None => (
+                format!("{action}: {total} items — press Scan to refresh"),
+                5.0,
+            ),
+        };
+        self.toast = Some((message, self.now + secs));
     }
 
     /// True when `node` or any of its ancestors has been marked deleted since the last scan.
@@ -2599,6 +2903,8 @@ fn run_scan_source(source: &ScanSource, opts: &ScanOptions) -> std::io::Result<S
                 method: MethodUsed::Csv,
                 elapsed: Duration::ZERO,
                 errors: 0,
+                unreadable: Vec::new(),
+                skipped_mounts: Vec::new(),
                 cancelled: false,
                 fallback_reason: None,
                 mft: None,
@@ -2633,6 +2939,8 @@ fn run_scan_source(source: &ScanSource, opts: &ScanOptions) -> std::io::Result<S
                 method: MethodUsed::Walk,
                 elapsed: start.elapsed(),
                 errors,
+                unreadable: Vec::new(),
+                skipped_mounts: Vec::new(),
                 cancelled,
                 fallback_reason: fallback,
                 mft: None,

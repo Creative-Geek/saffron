@@ -1,48 +1,70 @@
-//! `saffron-cli` — Saffron's fast scan engine CLI and benchmark harness.
+//! `saffron-cli` — "what is using my disk?" from a terminal, plus the scan benchmark harness.
 //!
-//! Commands:
-//!   scan <path> [--method auto|mft|walk] [--no-one-fs] [--hardlinks once|each]
-//!               [--top N] [--ext N] [--search QUERY]
-//!   mft <dump-file> [--root-name NAME] [--hardlinks once|each] [--top N] [--ext N]
-//!   bench <path> [--runs N] [--warmup N] [--walk] [--no-one-fs]
-//!   dump-mft <drive> <out>          (Windows Administrator only)
-//!
-//! The engine is consumed in-process by the UI; this CLI exists for scanning, fixtures and
-//! repeatable benchmarks.
+//! The engine is consumed in-process by the UI; this CLI is for people, scripts and AI agents.
 
+mod report;
+
+use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use saffron_engine::{
-    HardLinks, Method, MethodUsed, NodeFilter, Progress, Scan, ScanOptions, SortKey, Tree,
-    WalkOptions, scan,
+    HardLinks, Method, MethodUsed, NONE, Scan, ScanOptions, Tree, WalkOptions, scan,
 };
 
 const HELP: &str = "\
-saffron-cli — Saffron's fast disk-usage scan CLI and benchmark harness
+saffron-cli: find out what is using disk space
 
 USAGE:
-  saffron-cli scan <path> [--method auto|mft|walk] [--no-one-fs]
-                          [--hardlinks once|each] [--top N] [--ext N] [--search QUERY]
-  saffron-cli mft <dump-or-image> [--root-name NAME] [--hardlinks once|each] [--top N] [--ext N]
-  saffron-cli bench <path> [--runs N] [--warmup N] [--walk] [--no-one-fs]
-  saffron-cli dump-mft <drive> <out>
+  saffron-cli report <target> [options]    Report what takes up the space (read-only)
+  saffron-cli <target> [options]           Same as report
+  saffron-cli bench <folder> [--runs N] [--warmup N] [--walk] [--no-one-fs]
+  saffron-cli dump-mft <drive> <out>       Copy a live $MFT to a file (Windows, Administrator)
   saffron-cli --help | --version
 
-NOTES:
-  scan   MFT is used only on Windows NTFS with Administrator rights; otherwise a directory
-         walk (Linux getdents64+statx fast path, portable fallback) is used.
-  mft    Reads a raw $MFT dump file or an NTFS volume image (e.g. mkntfs .img); portable,
-         so it works on Linux for fixtures/images without Windows.
-  bench  Runs repeated directory walks and reports wall time and files/sec.
+TARGET:
+  A folder or drive (/, /home/me, C:\\), a snapshot written by --save (.csv),
+  or a raw $MFT dump or NTFS volume image.
+
+REPORT OPTIONS:
+  --path <dir>        Describe only this folder inside the target
+  --depth <n>         Levels in the folder breakdown (default 4)
+  --min-size <size>   Smallest entry to list, e.g. 500MB or 2GB (default 1% of the total)
+  --limit <n>         Most entries listed per folder (default 12)
+  --top <n>           Largest files to list (default 15, 0 = none)
+  --types <n>         File types to list (default 10, 0 = none)
+  --search <text>     Also list the 50 largest entries whose name contains <text>
+                      (--min-size applies when given)
+  --by <measure>      allocated = space used on disk (default), size = logical size
+  --json              Machine-readable output; all sizes are bytes
+  --save <file.csv>   Also save the whole scan, to report on again without rescanning
+  --method <m>        auto (default), walk, or mft (Windows NTFS, Administrator)
+  --no-one-fs         Also descend into other mounted filesystems (Unix)
+  --hardlinks <h>     once (default) or each, for MFT scans
+  --root-name <name>  Drive name to show for an MFT dump or image (default C:\\)
+
+FOR SCRIPTS AND AI AGENTS:
+  1. Run `saffron-cli report <drive or folder>`. Read Notes first: they say what is missing
+     from the totals.
+  2. Drill into big folders with --path, and lower --min-size or raise --depth for detail.
+     If scanning is slow, add --save scan.csv once and report on scan.csv afterwards.
+  3. Nothing is ever deleted or changed by report. Confirm with the user before removing files.
+  Exit status: 0 success, 1 the scan failed, 2 bad arguments.
 ";
 
 fn main() -> ExitCode {
+    // A closed pipe (`| head`) ends the program quietly instead of panicking.
+    #[cfg(unix)]
+    // SAFETY: restoring the default disposition before any thread is started.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Usage(msg)) => {
-            eprintln!("error: {msg}\n\n{HELP}");
+            eprintln!("error: {msg}\nRun `saffron-cli --help` for usage.");
             ExitCode::from(2)
         }
         Err(CliError::Run(msg)) => {
@@ -63,16 +85,34 @@ impl From<std::io::Error> for CliError {
     }
 }
 
+const REPORT_VALUES: [&str; 11] = [
+    "path",
+    "depth",
+    "min-size",
+    "limit",
+    "top",
+    "types",
+    "search",
+    "by",
+    "save",
+    "method",
+    "hardlinks",
+];
+const REPORT_SWITCHES: [&str; 2] = ["json", "no-one-fs"];
+
 fn run(args: &[String]) -> Result<(), CliError> {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return Err(CliError::Usage("missing command".into()));
+        return Err(CliError::Usage("missing command or target".into()));
     };
     let rest = &args[1..];
+    if args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "help")
+    {
+        let _ = std::io::stdout().write_all(HELP.as_bytes());
+        return Ok(());
+    }
     match cmd {
-        "-h" | "--help" | "help" => {
-            print!("{HELP}");
-            Ok(())
-        }
         "-V" | "--version" | "version" => {
             println!(
                 "saffron-cli {} (Saffron scan engine)",
@@ -80,11 +120,14 @@ fn run(args: &[String]) -> Result<(), CliError> {
             );
             Ok(())
         }
-        "scan" => cmd_scan(rest),
-        "mft" => cmd_mft(rest),
+        // `scan` and `mft` are the earlier names of `report`.
+        "report" | "scan" | "mft" => cmd_report(rest),
         "bench" => cmd_bench(rest),
         "dump-mft" => cmd_dump_mft(rest),
-        other => Err(CliError::Usage(format!("unknown command {other:?}"))),
+        other if other.starts_with("--") || Path::new(other).exists() => cmd_report(args),
+        other => Err(CliError::Usage(format!(
+            "{other:?} is not a command or an existing path"
+        ))),
     }
 }
 
@@ -93,24 +136,33 @@ struct Opts {
     flags: Vec<(String, String)>,
 }
 
-fn parse_opts(args: &[String], value_flags: &[&str]) -> Result<Opts, CliError> {
+fn parse_opts(args: &[String], values: &[&str], switches: &[&str]) -> Result<Opts, CliError> {
     let mut positional = Vec::new();
     let mut flags = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if let Some(name) = a.strip_prefix("--") {
-            if let Some((k, v)) = name.split_once('=') {
-                flags.push((k.to_string(), v.to_string()));
-            } else if value_flags.contains(&name) {
-                let Some(v) = args.get(i + 1) else {
-                    return Err(CliError::Usage(format!("--{name} needs a value")));
-                };
-                flags.push((name.to_string(), v.clone()));
-                i += 1;
+            let (name, inline) = match name.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (name, None),
+            };
+            let value = if switches.contains(&name) && inline.is_none() {
+                "true".to_string()
+            } else if values.contains(&name) {
+                match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        args.get(i)
+                            .cloned()
+                            .ok_or_else(|| CliError::Usage(format!("--{name} needs a value")))?
+                    }
+                }
             } else {
-                flags.push((name.to_string(), "true".into()));
-            }
+                return Err(CliError::Usage(format!("unknown option {a}")));
+            };
+            flags.push((name.to_string(), value));
         } else {
             positional.push(a.clone());
         }
@@ -135,6 +187,16 @@ impl Opts {
                 .map_err(|_| CliError::Usage(format!("--{name} expects a number, got {v:?}"))),
         }
     }
+    fn target(&self) -> Result<&str, CliError> {
+        match self.positional.as_slice() {
+            [one] => Ok(one),
+            [] => Err(CliError::Usage("missing target folder or file".into())),
+            _ => Err(CliError::Usage(format!(
+                "expected one target, got {:?}",
+                self.positional
+            ))),
+        }
+    }
     fn hard_links(&self) -> Result<HardLinks, CliError> {
         match self.get("hardlinks").unwrap_or("once") {
             "once" => Ok(HardLinks::CountOnce),
@@ -146,12 +208,121 @@ impl Opts {
     }
 }
 
-fn cmd_scan(args: &[String]) -> Result<(), CliError> {
-    let opts = parse_opts(args, &["method", "hardlinks", "top", "ext", "search"])?;
-    let path = opts
-        .positional
-        .first()
-        .ok_or_else(|| CliError::Usage("scan needs a path".into()))?;
+/// `500MB`, `2g`, `1.5 GiB` or a plain number of bytes (1 KB = 1024).
+fn parse_size(text: &str) -> Option<u64> {
+    let t = text.trim().to_ascii_lowercase();
+    let split = t
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(t.len());
+    let number: f64 = t[..split].parse().ok()?;
+    let shift = match t[split..].trim() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return None,
+    };
+    Some((number * (1u64 << shift) as f64) as u64)
+}
+
+/// Load the target: scan a folder, or read a snapshot, `$MFT` dump or NTFS image.
+fn load(target: &str, root_name: &str, opts: &ScanOptions) -> Result<Scan, CliError> {
+    let fail = |e: std::io::Error| CliError::Run(format!("{target}: {e}"));
+    let path = Path::new(target);
+    if !path.is_file() {
+        return scan(path, opts).map_err(fail);
+    }
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+    {
+        let start = std::time::Instant::now();
+        let tree = saffron_engine::csv::load_csv(path).map_err(fail)?;
+        return Ok(Scan {
+            tree,
+            method: MethodUsed::Csv,
+            elapsed: start.elapsed(),
+            errors: 0,
+            unreadable: Vec::new(),
+            skipped_mounts: Vec::new(),
+            cancelled: false,
+            fallback_reason: None,
+            mft: None,
+        });
+    }
+    let mut head = [0u8; 4];
+    let is_record = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && &head == b"FILE";
+    if is_record || saffron_engine::is_ntfs_image(path) {
+        return saffron_engine::load_mft_auto(path, root_name, opts).map_err(fail);
+    }
+    Err(CliError::Run(format!(
+        "{target} is a file, not a folder, saved .csv snapshot, $MFT dump or NTFS image"
+    )))
+}
+
+/// True when `path` is the top of a disk: a drive root, `/`, or a mount point.
+fn is_disk_root(path: &str) -> bool {
+    let path = Path::new(path);
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (std::fs::metadata(path), std::fs::metadata(parent)),
+            (Ok(a), Ok(b)) if a.dev() != b.dev()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        false
+    }
+}
+
+fn find_folder(tree: &Tree, path: &str) -> Result<u32, CliError> {
+    let missing = || CliError::Run(format!("no folder {path:?} in this scan"));
+    let normal = |s: &str| {
+        s.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let root = normal(&tree.path(tree.root));
+    let wanted = normal(path);
+    let absolute = path.starts_with(['/', '\\']) || path.get(1..2) == Some(":");
+    // Multi-folder snapshots have a label for a root, so any of their paths may be absolute.
+    let labelled = tree
+        .children(tree.root)
+        .any(|c| normal(&tree.path(c)).starts_with('/') && !root.starts_with('/'));
+    let inside = wanted == root || wanted.starts_with(&format!("{root}/"));
+    if absolute && !inside && !labelled {
+        return Err(missing());
+    }
+    let id = tree.find(path).filter(|&i| i != NONE).ok_or_else(missing)?;
+    if !tree.node(id).is_dir {
+        return Err(CliError::Run(format!("{path:?} is a file, not a folder")));
+    }
+    Ok(id)
+}
+
+fn cmd_report(args: &[String]) -> Result<(), CliError> {
+    let mut values = REPORT_VALUES.to_vec();
+    values.push("root-name");
+    // `--ext` is the earlier name of `--types`.
+    values.push("ext");
+    let opts = parse_opts(args, &values, &REPORT_SWITCHES)?;
+    let target = opts.target()?;
+    // `C:` alone means the current folder on that drive; people mean the drive.
+    let target = if target.len() == 2 && target.ends_with(':') {
+        format!("{target}\\")
+    } else {
+        target.to_string()
+    };
     let method = match opts.get("method").unwrap_or("auto") {
         "auto" => Method::Auto,
         "mft" => Method::Mft,
@@ -162,9 +333,33 @@ fn cmd_scan(args: &[String]) -> Result<(), CliError> {
             )));
         }
     };
-    let top = opts.number("top", 10)?;
-    let ext_n = opts.number("ext", 15)?;
-    let progress = Progress::new();
+    let by = match opts.get("by").unwrap_or("allocated") {
+        "allocated" => report::By::Allocated,
+        "size" => report::By::Size,
+        v => {
+            return Err(CliError::Usage(format!(
+                "--by expects allocated|size, got {v:?}"
+            )));
+        }
+    };
+    let min_size = opts
+        .get("min-size")
+        .map(|v| {
+            parse_size(v).ok_or_else(|| {
+                CliError::Usage(format!("--min-size expects a size like 500MB, got {v:?}"))
+            })
+        })
+        .transpose()?;
+    let types = opts.number("ext", 10)?;
+    let report_opts = report::Options {
+        by,
+        depth: opts.number("depth", 4)?,
+        per_folder: opts.number("limit", 12)?,
+        min_size,
+        top_files: opts.number("top", 15)?,
+        types: opts.number("types", types)?,
+        search: opts.get("search").map(str::to_string),
+    };
     let scan_opts = ScanOptions {
         method,
         hard_links: opts.hard_links()?,
@@ -172,48 +367,43 @@ fn cmd_scan(args: &[String]) -> Result<(), CliError> {
             one_file_system: opts.get("no-one-fs").is_none(),
             ..Default::default()
         },
-        cancel: Default::default(),
-        progress: Some(progress),
-    };
-    let scan = scan(path, &scan_opts).map_err(|e| CliError::Run(e.to_string()))?;
-    print_scan(&scan, &scan_opts, top, ext_n, opts.get("search"));
-    Ok(())
-}
-
-fn cmd_mft(args: &[String]) -> Result<(), CliError> {
-    let opts = parse_opts(args, &["root-name", "hardlinks", "top", "ext"])?;
-    let path = opts
-        .positional
-        .first()
-        .ok_or_else(|| CliError::Usage("mft needs a dump or image file path".into()))?;
-    let root_name = opts.get("root-name").unwrap_or("C:\\");
-    let top = opts.number("top", 10)?;
-    let ext_n = opts.number("ext", 15)?;
-    let scan_opts = ScanOptions {
-        hard_links: opts.hard_links()?,
         ..Default::default()
     };
-    let scan = if is_ntfs_image(path) {
-        saffron_engine::load_mft_image(path, root_name, &scan_opts)
-    } else {
-        saffron_engine::load_mft(path, root_name, &scan_opts)
+    let scan = load(&target, opts.get("root-name").unwrap_or("C:\\"), &scan_opts)?;
+    if let Some(out) = opts.get("save") {
+        saffron_engine::csv::export_csv(&scan.tree, out)
+            .map_err(|e| CliError::Run(format!("could not save {out}: {e}")))?;
+        eprintln!("saved snapshot to {out}");
     }
-    .map_err(|e| CliError::Run(e.to_string()))?;
-    print_scan(&scan, &scan_opts, top, ext_n, None);
-    Ok(())
-}
-
-fn is_ntfs_image(path: &str) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
+    let tree = &scan.tree;
+    let focus = match opts.get("path") {
+        Some(path) => find_folder(tree, path)?,
+        None => tree.root,
     };
-    let mut head = [0u8; 11];
-    f.read_exact(&mut head).is_ok() && &head[3..11] == b"NTFS    "
+    let live = matches!(scan.method, MethodUsed::Walk | MethodUsed::Mft);
+    let scanned = tree.path(tree.root);
+    let report = report::Report {
+        scan: &scan,
+        focus,
+        opts: report_opts,
+        disk: live
+            .then(|| saffron_engine::disk::disk_info(&scanned))
+            .flatten(),
+        whole_disk: live && is_disk_root(&scanned),
+        target: target.clone(),
+        newest: Default::default(),
+    };
+    let text = if opts.get("json").is_some() {
+        report.json()
+    } else {
+        report.text()
+    };
+    let _ = std::io::stdout().write_all(text.as_bytes());
+    Ok(())
 }
 
 fn cmd_dump_mft(args: &[String]) -> Result<(), CliError> {
-    let opts = parse_opts(args, &[])?;
+    let opts = parse_opts(args, &[], &[])?;
     if opts.positional.len() != 2 {
         return Err(CliError::Usage("dump-mft needs <drive> <out-file>".into()));
     }
@@ -223,7 +413,7 @@ fn cmd_dump_mft(args: &[String]) -> Result<(), CliError> {
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), CliError> {
-    let opts = parse_opts(args, &["runs", "warmup"])?;
+    let opts = parse_opts(args, &["runs", "warmup"], &["walk", "no-one-fs"])?;
     let path = opts
         .positional
         .first()
@@ -315,152 +505,6 @@ struct RunResult {
     nodes: u64,
     #[allow(dead_code)]
     method: MethodUsed,
-}
-
-fn print_scan(scan: &Scan, opts: &ScanOptions, top: usize, ext_n: usize, search: Option<&str>) {
-    let t = &scan.tree;
-    let root = t.node(t.root);
-    let entries = root.files + root.dirs + 1;
-    println!("path: {}", t.path(t.root));
-    println!(
-        "method: {} (requested {:?}){}{}",
-        scan.method.as_str(),
-        opts.method,
-        scan.fallback_reason
-            .as_deref()
-            .map(|r| format!(" — fallback: {r}"))
-            .unwrap_or_default(),
-        if scan.cancelled { " — CANCELLED" } else { "" }
-    );
-    println!(
-        "elapsed: {:.2} ms ({:.0} files/s, {:.0} entries/s)",
-        ms(scan.elapsed),
-        per_sec(root.files, scan.elapsed),
-        per_sec(entries, scan.elapsed)
-    );
-    println!(
-        "entries: {} ({} files, {} folders)",
-        fmt_count(entries),
-        fmt_count(root.files),
-        fmt_count(root.dirs)
-    );
-    println!(
-        "size: {} logical / {} allocated",
-        fmt_bytes(root.size),
-        fmt_bytes(root.allocated)
-    );
-    println!("errors: {}", fmt_count(scan.errors));
-    if let Some(m) = &scan.mft {
-        println!(
-            "mft: record_size={} records_total={} in_use={} corrupt={} orphans={} bytes_read={} read_parse={:.1}ms build={:.1}ms",
-            m.record_size,
-            m.records_total,
-            m.records_in_use,
-            m.records_corrupt,
-            m.orphans,
-            m.bytes_read,
-            m.read_parse_time.as_secs_f64() * 1000.0,
-            m.build_time.as_secs_f64() * 1000.0
-        );
-    }
-
-    if top > 0 {
-        println!("\nTop {top} files:");
-        for (rank, &id) in t.top_files(t.root, top).iter().enumerate() {
-            let n = t.node(id);
-            println!(
-                "  {:>3}. {:>10}  {:>10}  {}",
-                rank + 1,
-                fmt_bytes(n.size),
-                fmt_bytes(n.allocated),
-                t.path(id)
-            );
-        }
-        println!("\nTop {top} folders:");
-        for (rank, &id) in t.top_dirs(t.root, top).iter().enumerate() {
-            let n = t.node(id);
-            println!(
-                "  {:>3}. {:>10}  {:>10}  {}",
-                rank + 1,
-                fmt_bytes(n.size),
-                fmt_bytes(n.allocated),
-                t.path(id)
-            );
-        }
-    }
-
-    if ext_n > 0 {
-        let exts = t.extensions(t.root);
-        println!(
-            "\nExtensions ({} total, top {}):",
-            exts.len(),
-            ext_n.min(exts.len())
-        );
-        for e in exts.iter().take(ext_n) {
-            println!(
-                "  {:>10}  {:>10}  {:>7} files  .{}",
-                fmt_bytes(e.size),
-                fmt_bytes(e.allocated),
-                fmt_count(e.files),
-                if e.extension.is_empty() {
-                    "(none)"
-                } else {
-                    &e.extension
-                }
-            );
-        }
-    }
-
-    if let Some(q) = search {
-        let res = t.search(t.root, q, &Default::default());
-        println!(
-            "\nSearch {:?}: {} matches ({} examined), showing {}",
-            q,
-            fmt_count(res.matches),
-            fmt_count(res.examined),
-            res.hits.len()
-        );
-        for &id in &res.hits {
-            let n = t.node(id);
-            println!(
-                "  {:>10}  {:>10}  {}",
-                fmt_bytes(n.size),
-                fmt_bytes(n.allocated),
-                t.path(id)
-            );
-        }
-    }
-
-    // Show a paged children query through the public query API (first folder with children).
-    if let Some(dir) = first_dir_with_children(t) {
-        let page = t.children_page(&saffron_engine::ChildrenQuery {
-            parent: dir,
-            sort: SortKey::Size,
-            descending: true,
-            filter: NodeFilter::All,
-            offset: 0,
-            limit: 3,
-        });
-        if page.total > 0 {
-            let names: Vec<String> = page
-                .nodes
-                .iter()
-                .map(|&i| format!("{} ({})", t.node(i).name, fmt_bytes(t.node(i).size)))
-                .collect();
-            println!(
-                "\nLargest children of {} ({} total): {}",
-                t.path(dir),
-                page.total,
-                names.join(", ")
-            );
-        }
-    }
-}
-
-fn first_dir_with_children(t: &Tree) -> Option<u32> {
-    t.preorder(t.root)
-        .into_iter()
-        .find(|&i| t.node(i).is_dir && t.node(i).first_child != saffron_engine::NONE)
 }
 
 fn ms(d: Duration) -> f64 {
