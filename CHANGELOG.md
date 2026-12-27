@@ -4,7 +4,7 @@
 
 **Saffron v1.3.0**
 
-- **In-app updates:** **Updates → Update Now** downloads the new version, checks its signature and SHA-256, replaces the program and restarts. Usually only a small patch is downloaded; if no patch matches your version, the compressed full program is downloaded instead.
+- **In-app updates:** **Updates → Update Now** downloads the new version, checks its signature and SHA-256, replaces the program and restarts. If a patch fails or doesn't match, it falls back to the compressed full program.
 - **Small downloads:** a patch from the version you have is used when available, otherwise the compressed full program is downloaded. Patches are typically only a few megabytes: the patch for this release was 3.7 MB on Windows and 5.1 MB on Linux, against 15.9 MB and 20.1 MB for the full compressed program. The dialog shows the download progress.
 - **Signed updates only:** every update must be signed with Saffron's release key and match its checksum. Unsigned updates, tampered files, downgrades and unsupported systems are refused.
 - **Headless update:** `saffron --update` checks, downloads and installs without opening the window. `saffron --check-updates` and `saffron --version` report without installing.
