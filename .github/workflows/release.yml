@@ -51,10 +51,13 @@ jobs:
             --new new --old old --old-version "${previous#v}" --key key.pem --out update
           rm key.pem
 
+      - name: Read release notes
+        run: python3 scripts/release_notes.py "$GITHUB_REF_NAME" > notes.md
+
       - name: Publish
         run: |
           set -euo pipefail
           # Draft first so nobody sees a release with files still missing.
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "Saffron $GITHUB_REF_NAME" --generate-notes new/* update/*
+            --title "Saffron $GITHUB_REF_NAME" --notes-file notes.md new/* update/*
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

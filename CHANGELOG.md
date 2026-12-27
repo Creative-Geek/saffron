@@ -1,0 +1,52 @@
+# Changelog
+
+## v1.3.0
+
+**Saffron v1.3.0**
+
+- **In-app updates:** **Updates → Update Now** downloads the new version, checks its signature and SHA-256, replaces the program and restarts. Usually only a small patch is downloaded; if no patch matches your version, the compressed full program is downloaded instead.
+- **Small downloads:** a patch from the version you have is used when available, otherwise the compressed full program is downloaded. Patches are typically only a few megabytes: the patch for this release was 3.7 MB on Windows and 5.1 MB on Linux, against 15.9 MB and 20.1 MB for the full compressed program. The dialog shows the download progress.
+- **Signed updates only:** every update must be signed with Saffron's release key and match its checksum. Unsigned updates, tampered files, downgrades and unsupported systems are refused.
+- **Headless update:** `saffron --update` checks, downloads and installs without opening the window. `saffron --check-updates` and `saffron --version` report without installing.
+- **Collapse selection fix:** folding a folder while a single file inside it was highlighted now moves the highlight to that folder, so Delete no longer acts on a hidden file. Multi-selection still drops entries that go out of sight.
+
+**Updating from v1.2.0 or older:** those versions don't have the updater yet. Download Saffron v1.3.0 below once by hand; future updates can then be installed from inside the app. In-app updates are available on x86_64 Windows and Linux. The Windows program is not Authenticode-signed, so SmartScreen may warn on first download. macOS is not packaged yet.
+
+**Full changelog:** https://github.com/Creative-Geek/saffron/compare/v1.2.0...v1.3.0
+
+## v1.2.0
+
+**Saffron v1.2.0**
+
+- **Multi-selection:** Ctrl+click adds or removes, Shift+click selects a range, Ctrl+Shift+click adds a range, Shift+Up/Down extends from the keyboard. Delete works on the whole selection after one confirmation.
+- **Folder animation:** entries unfold downwards from their folder and fold back into it.
+- **Finalizing scan:** a highlight now sweeps across the progress bar while the results are built.
+- **Saffron CLI:** new `report` command showing what uses the space (folder breakdown, largest files, common cache/build folders, file types), with `--json`, `--save` snapshots and `--path` drill-down. `scan` and `mft` still work as names for it, with the new output. Unknown options are now rejected, and piping into `head` no longer crashes.
+
+Unsigned binaries; Windows SmartScreen may warn. macOS is not packaged yet.
+
+**Full changelog:** https://github.com/Creative-Geek/saffron/compare/v1.1.0...v1.2.0
+
+## v1.1.0
+
+**Saffron v1.1.0** — *See what's eating your disk.*
+
+- **Delete without rescanning:** confirmed Delete / Shift+Delete / context-menu Delete marks the entry deleted in place. The row gets a strikethrough name and dimmed icon, and its treemap tiles turn red. A second Delete on an already-deleted entry is refused. Click **Scan** to refresh and rebuild totals.
+- **Crash reports and logs:** crashes write a report with version, OS, time, thread, source location, message and backtrace, and show a Windows error dialog. `saffron.log` records startup, scans, deletes and update checks, and rotates at 2 MiB.
+- **Smooth scan progress:** the scan overlay shows a live progress bar with bytes and percentage, updates file and folder counters while scanning, and switches to "Finalizing scan" while results are built.
+- **File groups sort normally:** loose-files groups sort among sibling folders by the active column using direct-only totals instead of always staying on top.
+- **Left arrow on files in groups:** Left highlights the group, then collapses it, then highlights the parent folder, then collapses that.
+- **CLI naming:** the release console tools are `saffron-cli-linux-x86_64` and `saffron-cli-windows-x86_64.exe`.
+
+**Full changelog:** https://github.com/Creative-Geek/saffron/compare/v1.0.0...v1.1.0
+
+## v1.0.0
+
+**Saffron v1.0.0** — *See what's eating your disk.*
+
+- **Flat File View:** switch between **Tree View** and **File View** above the table. File View lists every file in the scan, sortable by Name, Size, Allocated or Modified, with Folder path, Extension, Size, Allocated, % of Scan, Modified and Attributes columns. Search filters by file name or folder path; double-click or Enter reveals the file in Tree View.
+- **Check for Updates:** the **Updates** button checks GitHub Releases and reports when Saffron is up to date or offers the release page when a newer version exists. CLI helpers: `saffron --check-updates` and `saffron --version`.
+- **Context-menu Delete targets the clicked entry:** right-clicking an entry and choosing Delete confirms deletion of that entry even when a different row is highlighted.
+- **Version 1.0.0:** app and engine versions, Windows VERSIONINFO resource, header version label and refreshed README screenshots.
+
+Unsigned binaries; Windows SmartScreen may warn. macOS is not packaged yet.
