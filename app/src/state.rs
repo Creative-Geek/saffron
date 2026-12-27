@@ -16,6 +16,7 @@ use saffron_engine::{
 };
 
 use crate::drives::{self, DiskInfo, DriveEntry};
+use crate::selfupdate;
 use crate::update::{self, ReleaseInfo, UpdateStatus};
 use crate::util::*;
 
@@ -235,6 +236,26 @@ pub fn node_hidden(node: &saffron_engine::Node) -> bool {
     }
 }
 
+pub struct Install {
+    pub progress: selfupdate::Progress,
+    /// Delivers the program to restart, or the failure. `None` once finished.
+    rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    pub error: Option<String>,
+}
+
+impl Install {
+    pub fn new(
+        progress: selfupdate::Progress,
+        rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    ) -> Self {
+        Install {
+            progress,
+            rx,
+            error: None,
+        }
+    }
+}
+
 pub struct State {
     // target + scan lifecycle
     pub target: PathBuf,
@@ -361,6 +382,8 @@ pub struct State {
     pub update_status: UpdateStatus,
     pub update_dialog_open: bool,
     pub update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
+    /// An in-app update being downloaded, or the reason it failed.
+    pub installing: Option<Install>,
 }
 
 impl State {
@@ -481,6 +504,7 @@ impl State {
             update_status: UpdateStatus::Idle,
             update_dialog_open: false,
             update_rx: None,
+            installing: None,
         }
     }
 
@@ -533,7 +557,69 @@ impl State {
         }
     }
 
+    /// Download and install the available release, then restart into it.
+    pub fn start_update_install(&mut self) {
+        let UpdateStatus::Available { latest, .. } = &self.update_status else {
+            return;
+        };
+        if self.installing.as_ref().is_some_and(|i| i.error.is_none()) {
+            return;
+        }
+        let tag = latest.clone();
+        let progress = selfupdate::Progress::default();
+        let (tx, rx) = mpsc::channel();
+        self.installing = Some(Install::new(progress.clone(), Some(rx)));
+        if self.headless_sync {
+            return;
+        }
+        crate::logging::log_line("INFO", &format!("installing update {tag}"));
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(selfupdate::update_to(&tag, &progress));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn poll_install(&mut self) -> bool {
+        let Some(install) = &mut self.installing else {
+            return false;
+        };
+        let Some(rx) = &install.rx else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => Err("The update stopped unexpectedly".into()),
+        };
+        install.rx = None;
+        let restarted = result.and_then(|exe| {
+            std::process::Command::new(&exe)
+                .args(std::env::args_os().skip(1))
+                .spawn()
+                .map_err(|e| format!("Updated, but could not restart: {e}. Open Saffron again."))
+        });
+        match restarted {
+            Ok(_) => {
+                crate::logging::log_line("INFO", "update installed; restarting");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                crate::logging::log_line("ERROR", &format!("update failed: {e}"));
+                install.error = Some(e);
+                true
+            }
+        }
+    }
+
     pub fn close_update_dialog(&mut self) {
+        // Closing mid-download would leave the restart to come as a surprise.
+        match &self.installing {
+            Some(i) if i.error.is_none() => return,
+            _ => self.installing = None,
+        }
         self.update_dialog_open = false;
     }
 
@@ -1016,6 +1102,10 @@ impl State {
             && now > *until
         {
             self.toast = None;
+            changed = true;
+        }
+
+        if self.poll_install() {
             changed = true;
         }
 
@@ -1615,6 +1705,11 @@ impl State {
         }
         let old = self.rows.clone();
         self.rebuild_rows();
+        if !open && self.selected_row_key().is_none() {
+            let multi = self.multi.take();
+            self.select_entry(id, group);
+            self.multi = multi;
+        }
         let same = |a: &Row, b: &Row| a.node == b.node && a.kind == b.kind;
         let at = old
             .iter()

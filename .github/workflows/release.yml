@@ -1,0 +1,60 @@
+name: Release
+
+# Push a tag such as v1.3.0 to build, test, sign and publish that release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect programs and check the version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$version\"" app/Cargo.toml
+          mkdir new
+          cp artifacts/saffron-windows-x86_64/saffron.exe new/saffron-windows-x86_64.exe
+          cp artifacts/saffron-windows-x86_64/saffron-cli.exe new/saffron-cli-windows-x86_64.exe
+          cp artifacts/saffron-linux-x86_64/saffron new/saffron-linux-x86_64
+          cp artifacts/saffron-linux-x86_64/saffron-cli new/saffron-cli-linux-x86_64
+          chmod +x new/saffron-linux-x86_64 new/saffron-cli-linux-x86_64
+
+      - name: Build and sign the update files
+        env:
+          SAFFRON_UPDATE_KEY: ${{ secrets.SAFFRON_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$SAFFRON_UPDATE_KEY" > key.pem
+          previous="$(gh release view --json tagName -q .tagName)"
+          mkdir old
+          gh release download "$previous" -D old \
+            -p saffron-windows-x86_64.exe -p saffron-linux-x86_64
+          python3 scripts/package_update.py --version "${GITHUB_REF_NAME#v}" \
+            --new new --old old --old-version "${previous#v}" --key key.pem --out update
+          rm key.pem
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          # Draft first so nobody sees a release with files still missing.
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Saffron $GITHUB_REF_NAME" --generate-notes new/* update/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

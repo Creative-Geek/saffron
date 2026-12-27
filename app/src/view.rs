@@ -3,6 +3,7 @@
 //! properties dialog, search popup, tooltip and scanning overlay.
 
 use std::borrow::Cow;
+use std::sync::atomic::Ordering;
 
 use rune::tok::type_;
 use rune::{
@@ -2882,6 +2883,13 @@ fn update_dialog(s: &State) -> Option<El> {
                         .on_press(|s: &mut State| s.close_update_dialog()),
                 );
         }
+        UpdateStatus::Available { latest, .. } if s.installing.is_some() => {
+            let (title, detail, footer_row) = install_view(s, latest, footer);
+            body = body
+                .child(text(title).font(title_style()).color(TEXT))
+                .child(detail);
+            footer = footer_row;
+        }
         UpdateStatus::Available {
             latest,
             url: _,
@@ -2907,7 +2915,7 @@ fn update_dialog(s: &State) -> Option<El> {
                 )
                 .child(
                     text(format!(
-                        "You are running {current}. Open the release page to download the new build."
+                        "You are running {current}. Saffron can download the new version, install it and restart."
                     ))
                     .font(body_style())
                     .color(TEXT),
@@ -2915,6 +2923,7 @@ fn update_dialog(s: &State) -> Option<El> {
             if !name.is_empty() {
                 body = body.child(text(name.clone()).font(small_style()).color(DIM).truncate());
             }
+            let can_install = crate::selfupdate::PLATFORM.is_some();
             footer = footer
                 .child(
                     button("update-close", "Later", false)
@@ -2926,9 +2935,15 @@ fn update_dialog(s: &State) -> Option<El> {
                         .on_press(|s: &mut State| s.start_update_check()),
                 )
                 .child(
-                    button("update-open", "Open Release Page", true)
+                    button("update-open", "Release Page", !can_install)
                         .on_press(|s: &mut State| s.open_update_page()),
                 );
+            if can_install {
+                footer = footer.child(
+                    button("update-install", "Update Now", true)
+                        .on_press(|s: &mut State| s.start_update_install()),
+                );
+            }
         }
         UpdateStatus::Error(err) => {
             body = body
@@ -2991,6 +3006,63 @@ fn update_dialog(s: &State) -> Option<El> {
             .child(backdrop)
             .child(dialog),
     )
+}
+
+/// Title, body and buttons of the update dialog while installing, or after that failed.
+fn install_view(s: &State, latest: &str, footer: El) -> (String, El, El) {
+    let version = update::version_display(latest);
+    let Some(install) = &s.installing else {
+        return (version, el(), footer);
+    };
+    if let Some(error) = &install.error {
+        let footer = footer
+            .child(
+                button("update-close", "Close", false)
+                    .on_press(|s: &mut State| s.close_update_dialog()),
+            )
+            .child(el().grow(1.0))
+            .child(
+                button("update-open", "Release Page", false)
+                    .on_press(|s: &mut State| s.open_update_page()),
+            )
+            .child(
+                button("update-install", "Try Again", true)
+                    .on_press(|s: &mut State| s.start_update_install()),
+            );
+        let detail = text(error.clone()).font(body_style()).color(DANGER);
+        return (format!("Couldn't install {version}"), detail, footer);
+    }
+    let done = install.progress.done.load(Ordering::Relaxed);
+    let total = install.progress.total.load(Ordering::Relaxed);
+    let track_w = 468.0f32;
+    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+    let detail = col()
+        .gap(8.0)
+        .child(
+            el().key("update-track")
+                .w(track_w)
+                .h(8.0)
+                .radius(4.0)
+                .fill(PANEL3)
+                .child(
+                    el().key("update-fill")
+                        .absolute(0.0, 0.0)
+                        .w(track_w * frac)
+                        .h(8.0)
+                        .radius(4.0)
+                        .fill(rgb(0xf0c04a)),
+                ),
+        )
+        .child(
+            text(format!(
+                "{} of {} · Saffron restarts when this finishes",
+                fmt_bytes(done),
+                fmt_bytes(total)
+            ))
+            .font(small_style())
+            .color(DIM),
+        );
+    (format!("Downloading {version}…"), detail, footer)
 }
 
 fn scanning_overlay(s: &State) -> El {

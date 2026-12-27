@@ -20,6 +20,7 @@ mod icons;
 mod logging;
 #[allow(unsafe_code)]
 mod remove;
+mod selfupdate;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -117,6 +118,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.scanning {
         // Keep the timer and progress counters updating smoothly while a large scan runs.
         tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    if s.installing.as_ref().is_some_and(|i| i.error.is_none()) {
+        tx.wake_after(std::time::Duration::from_millis(100));
     }
     if s.anim.is_some() {
         tx.wake_after(std::time::Duration::from_millis(16));
@@ -269,6 +273,18 @@ fn scene_delete_many(s: &mut State) {
     let _ = s.request_delete(false);
 }
 
+fn scene_updating(s: &mut State) {
+    scene_update_available(s);
+    let progress = selfupdate::Progress::default();
+    progress
+        .done
+        .store(1_500_000, std::sync::atomic::Ordering::Relaxed);
+    progress
+        .total
+        .store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+    s.installing = Some(state::Install::new(progress, None));
+}
+
 fn scene_types_hidden(s: &mut State) {
     s.show_types = false;
 }
@@ -350,9 +366,31 @@ fn scene_update_available(s: &mut State) {
     };
 }
 
+/// `--update`: install the latest release without opening the window.
+fn cli_update() -> i32 {
+    let result = update::fetch_latest().and_then(|info| {
+        if !update::is_newer(&info.tag, update::CURRENT_VERSION) {
+            println!("Saffron is up to date.");
+            return Ok(());
+        }
+        selfupdate::update_to(&info.tag, &Default::default())
+            .map(|exe| println!("Updated to {}: {}", info.tag, exe.display()))
+    });
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Update failed: {e}");
+            1
+        }
+    }
+}
+
 /// Handle non-GUI helper flags before Rune starts a window.
 fn cli_early_exit() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--update") {
+        return Some(cli_update());
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
             "Saffron {}",
@@ -386,6 +424,7 @@ fn cli_early_exit() -> Option<i32> {
 }
 
 fn main() {
+    selfupdate::remove_leftovers();
     let cli_only = std::env::args()
         .skip(1)
         .any(|a| matches!(a.as_str(), "--version" | "-V" | "--check-updates"));
@@ -432,6 +471,7 @@ fn app_spec() -> AppSpec<State> {
             ("delete-many", scene_delete_many),
             ("finalizing", scene_finalizing),
             ("updates", scene_updates),
+            ("updating", scene_updating),
             ("update-available", scene_update_available),
             ("file-view", scene_file_view),
             ("files", scene_files),

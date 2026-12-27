@@ -20,7 +20,7 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ![Scan progress dialog with a determinate MFT progress bar, live counters and a smooth timer](screenshots/scanning.png)
 
-![Check for Updates dialog showing Saffron v1.2.0 is up to date with the latest GitHub release](screenshots/updates.png)
+![Check for Updates dialog showing Saffron v1.3.0 is up to date with the latest GitHub release](screenshots/updates.png)
 
 ![Explorer-style context menu over the treemap](screenshots/context.png)
 
@@ -52,7 +52,7 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 - **Delete without rescanning** — after a confirmed delete, Saffron does not rescan the disk: the entry stays in the tree with a strikethrough name and dimmed icon (descendants too for a folder), and its treemap tile(s) turn red. Pressing Delete again on an already-deleted entry is refused. Click **Scan** (refresh) when you want the deleted entries removed from view and totals rebuilt. External background filesystem watching is not implemented; Saffron's own Delete/Shift+Delete and context-menu Delete are marked in place.
 - **Context menu** — right-click a tree row or treemap tile for Open / Open in File Explorer, Open file location, Copy path, Copy name, Properties, and Delete.
 - **CSV export** — export the current scan tree to a CSV file (RFC 4180, full paths and sizes) from the header toolbar.
-- **Check for Updates** — the **Updates** button in the header (available on the start screen and results) opens a dialog that asks the public GitHub Releases API for the latest stable release, reports whether **Saffron v1.2.0** is up to date, and gives a one-click **Open Release Page** button when a newer version exists. Version-check failures and rate limits are shown with Retry and Releases Page actions. The check runs on a worker thread and never blocks scanning. You can also run `saffron --check-updates` (prints the result) or `saffron --version`.
+- **In-app updates** — the **Updates** button checks the public GitHub Releases API. When a newer version exists, **Update Now** downloads it, verifies it, replaces the program and restarts. Usually only a patch of a few megabytes is downloaded; otherwise the compressed program (about 16 MB on Windows). Every update must be signed with the release key and match its checksum, or it is refused. `saffron --update` does the same without opening the window, and `saffron --check-updates` / `--version` only report. In-app updates are available on x86_64 Windows and Linux, from v1.3.0 on.
 - **Crash handler, logs and diagnostics** — a startup panic hook writes a detailed crash report (`Version`, OS/arch, UTC time, pid, thread, source location, panic message and captured backtrace) to `logs/crash-<time>-<pid>.log`, appends an `ERROR ... PANIC` line to `saffron.log`, prints it to stderr, and on interactive Windows builds shows a native error dialog with the message and the crash report path. `saffron.log` also records startup, scan start/finish/failure, deletes and update-check results, and rotates at 2 MiB. Log directory (override with `SAFFRON_LOG_DIR`):
   - Windows: `%LOCALAPPDATA%\Saffron\logs`
   - Linux/BSD: `$XDG_STATE_HOME/saffron/logs` or `~/.local/state/saffron/logs`
@@ -62,7 +62,7 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ## Download
 
-**Saffron v1.2.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
+**Saffron v1.3.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
 
 - Windows: `saffron-windows-x86_64.exe` (app), `saffron-cli-windows-x86_64.exe` (Saffron CLI)
 - Linux: `saffron-linux-x86_64` (app), `saffron-cli-linux-x86_64` (Saffron CLI)
@@ -125,7 +125,7 @@ Scenes include `start`, `start-picker`, `folder`, `file`, `file-view`, `files`, 
 - `app/` — Saffron's Rune desktop UI (start screen, virtualized tree, Flat File View, cached treemap, extensions, search, properties, dialogs, Check for Updates, Windows elevation).
 - `crates/engine/` — `saffron-engine` library plus the `saffron-cli` console binary: UI-agnostic Rust scan engine (arena tree, Linux/portable walkers, raw NTFS MFT + image reader, hardlink/sparse/compressed accounting, queries, search, extensions, treemap layout/rasterizer, CSV import/export).
 
-Scanning and analysis are fully local/in-process. Saffron does not phone home or upload file data. The only network request is **Check for Updates**, which contacts the public GitHub Releases API only when you click **Updates** or run `saffron --check-updates`.
+Scanning and analysis are fully local/in-process. Saffron does not phone home or upload file data. The only network requests are for updates: the public GitHub Releases API when you click **Updates** or run `saffron --check-updates` / `--update`, and the release download when you ask to install.
 
 ## Platform notes
 

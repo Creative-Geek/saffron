@@ -1937,3 +1937,61 @@ fn folders_unfold_downwards_and_fold_back() {
     assert_eq!(rt.state.rows.len(), closed_rows);
     assert_eq!(below(&rt), closed_y);
 }
+
+#[test]
+fn collapsing_moves_a_hidden_highlight_to_the_folder() {
+    let dir = make_sample_dir();
+    let mut s = state_from_dir(dir.path());
+    let tree = s.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    let file = tree.find("Alpha/a.txt").unwrap();
+    s.reveal_node_sync(file);
+    s.toggle_dir(alpha);
+    assert_eq!((s.selected, s.selected_group), (alpha, false));
+    assert!(s.selected_row_key().is_some());
+
+    // Multi-selected entries that go out of sight are dropped, without adding the folder.
+    s.reveal_node_sync(file);
+    let top = tree.find("Beta").unwrap();
+    s.click_select(top, false, true, false);
+    assert_eq!(s.selection_roots().len(), 2);
+    s.toggle_dir(alpha);
+    assert_eq!(s.selection_roots(), [top]);
+}
+
+/// Files and a key as `scripts/package_update.py` produces them; see that script.
+/// `SAFFRON_UPDATE_TEST=<dir> cargo test -p saffron packaged_update -- --ignored`
+#[test]
+#[ignore]
+fn packaged_update_installs_by_patch_and_in_full_and_rejects_tampering() {
+    let dir = PathBuf::from(std::env::var("SAFFRON_UPDATE_TEST").unwrap());
+    let read = |p: PathBuf| fs::read(p).unwrap();
+    let key: [u8; 32] = read(dir.join("test.pub")).try_into().unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let fetch = |name: &str, limit: u64| {
+        asked.borrow_mut().push(name.to_string());
+        let bytes = read(dir.join("out").join(name));
+        assert!(bytes.len() as u64 <= limit);
+        Ok(bytes)
+    };
+    let old = read(dir.join("old/saffron-linux-x86_64"));
+    let new = read(dir.join("new/saffron-linux-x86_64"));
+    let prepare = |current: &[u8], key: &[u8; 32], running: &str| {
+        crate::selfupdate::prepare(&fetch, key, "linux-x86_64", running, "v9.0.0", current)
+    };
+
+    assert!(prepare(&old, &key, "1.0.0").unwrap() == new);
+    assert!(asked.borrow().last().unwrap().ends_with(".patch.zst"));
+    assert!(prepare(b"some other build", &key, "1.0.0").unwrap() == new);
+    assert_eq!(asked.borrow().last().unwrap(), "saffron-linux-x86_64.zst");
+    assert!(prepare(&old, crate::selfupdate::PUBLIC_KEY, "1.0.0").is_err());
+    assert!(
+        prepare(&old, &key, "9.0.0").is_err(),
+        "no reinstall or downgrade"
+    );
+
+    let exe = dir.join("installed");
+    fs::write(&exe, &old).unwrap();
+    crate::selfupdate::install(&exe, &new).unwrap();
+    assert!(read(exe) == new);
+}
