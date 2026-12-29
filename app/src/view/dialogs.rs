@@ -10,7 +10,7 @@ use super::{
 };
 use crate::icons;
 use crate::jobs::{End, Job, Kind, Status};
-use crate::settings::{DEPTHS, SORTS};
+use crate::settings::{DEPTHS, MAX_TASKS, SORTS, Settings};
 use crate::state::{Basis, FLY_SECS, GLOW_SECS, SettingsTab, State};
 use crate::util::*;
 
@@ -268,7 +268,7 @@ fn tasks_panel(s: &State) -> Option<El> {
         );
     if ended {
         head = head.child(
-            seg_button("tasks-clear", "Clear", false)
+            seg_button("tasks-clear", "Clear finished", false)
                 .on_press(|s: &mut State| s.jobs.clear_ended()),
         );
     }
@@ -640,7 +640,34 @@ fn compression_page(s: &State) -> El {
             compress_new_files
         )
     });
+    // btrfs keeps all cores busy with one task.
+    if cfg!(windows) || cfg!(test) {
+        page = page
+            .child(tasks_setting(
+                "ssd",
+                "Tasks at once on an SSD",
+                s.settings.tasks_ssd,
+                |v, n| v.tasks_ssd = n,
+            ))
+            .child(tasks_setting(
+                "hdd",
+                "Tasks at once on a hard disk",
+                s.settings.tasks_hdd,
+                |v, n| v.tasks_hdd = n,
+            ));
+    }
     page.child(excludes_field(s))
+}
+
+fn tasks_setting(id: &str, label: &str, now: usize, set: fn(&mut Settings, usize)) -> El {
+    let mut choice = row().gap(4.0);
+    for n in 1..=MAX_TASKS {
+        choice = choice.child(
+            seg_button(&format!("set-tasks-{id}-{n}"), &n.to_string(), n == now)
+                .on_press(move |s: &mut State| s.change_settings(|v| set(v, n))),
+        );
+    }
+    setting(label, "", choice)
 }
 
 /// The names never compressed: a count, and the whole list once it is unfolded.

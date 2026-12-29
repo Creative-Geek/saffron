@@ -27,7 +27,13 @@ pub struct Settings {
     pub protect_games: bool,
     /// btrfs: files added to a compressed folder later are compressed too.
     pub compress_new_files: bool,
+    /// Windows: compress tasks running at the same time on one drive.
+    pub tasks_ssd: usize,
+    pub tasks_hdd: usize,
 }
+
+/// Most compress tasks at once on one drive.
+pub const MAX_TASKS: usize = 5;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -44,6 +50,8 @@ impl Default for Settings {
             excludes: DEFAULT_EXCLUDES.to_string(),
             protect_games: true,
             compress_new_files: false,
+            tasks_ssd: 5,
+            tasks_hdd: 2,
         }
     }
 }
@@ -91,6 +99,10 @@ impl Settings {
     fn from_json(value: &Value) -> Self {
         let d = Settings::default();
         let flag = |key: &str, default: bool| value[key].as_bool().unwrap_or(default);
+        let tasks = |key: &str, default: usize| {
+            let n = value[key].as_u64().map_or(default, |n| n as usize);
+            n.clamp(1, MAX_TASKS)
+        };
         let word = |key: &str| value[key].as_str().unwrap_or_default();
         let codec = |key: &str, allowed: &[Codec], default: Codec| {
             Codec::from_id(word(key))
@@ -121,6 +133,8 @@ impl Settings {
                 .map_or(d.excludes, str::to_string),
             protect_games: flag("protect_directstorage_games", d.protect_games),
             compress_new_files: flag("compress_new_files", d.compress_new_files),
+            tasks_ssd: tasks("compress_tasks_ssd", d.tasks_ssd),
+            tasks_hdd: tasks("compress_tasks_hdd", d.tasks_hdd),
         }
     }
 
@@ -151,6 +165,8 @@ impl Settings {
             ("never_compress", json!(self.excludes)),
             ("protect_directstorage_games", json!(self.protect_games)),
             ("compress_new_files", json!(self.compress_new_files)),
+            ("compress_tasks_ssd", json!(self.tasks_ssd)),
+            ("compress_tasks_hdd", json!(self.tasks_hdd)),
         ] {
             out.insert(key.to_string(), value);
         }
@@ -218,6 +234,8 @@ mod tests {
             excludes: "*.zip".into(),
             protect_games: false,
             compress_new_files: true,
+            tasks_ssd: 3,
+            tasks_hdd: 1,
         };
         changed.save(&path).unwrap();
         assert_eq!(Settings::load(&path), changed);

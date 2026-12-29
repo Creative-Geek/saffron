@@ -30,7 +30,8 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 pub use known::Known;
 pub use plan::{DEFAULT_EXCLUDES, Excludes, Plan, PlanOptions, plan};
@@ -111,6 +112,63 @@ pub enum Operation {
         new_files: bool,
     },
     Uncompress,
+}
+
+/// How well a drive takes several compress tasks at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    Ssd,
+    /// Also storage that does not say what it is.
+    Hdd,
+    /// btrfs: the kernel uses all cores for one task already, and what a task saved is read from
+    /// the free space, which two tasks would share.
+    OneTask,
+}
+
+/// The drive holding `path`: a name to compare, and its kind.
+pub fn drive(path: &Path) -> (String, Storage) {
+    platform::drive(path)
+}
+
+/// Files being compressed at the same time by all tasks together. More than the processor has
+/// cores for makes nothing faster and the computer sluggish.
+struct Slots {
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+static SLOTS: Slots = Slots {
+    used: Mutex::new(0),
+    freed: Condvar::new(),
+};
+
+struct Slot(&'static Slots);
+
+impl Slots {
+    /// Wait a moment for a slot. `None` lets the caller see a pause or stop before it goes on
+    /// waiting.
+    fn take(&'static self) -> Option<Slot> {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        // A core to spare keeps the computer usable, where there are enough of them.
+        let max = if cpus > 4 { cpus - 1 } else { cpus };
+        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut used, _) = self
+            .freed
+            .wait_timeout_while(used, Duration::from_millis(50), |used| *used >= max)
+            .unwrap_or_else(|e| e.into_inner());
+        if *used >= max {
+            return None;
+        }
+        *used += 1;
+        Some(Slot(self))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
 }
 
 /// What happened to one file.
@@ -278,6 +336,9 @@ pub fn run(
         let mut report = Report::default();
         let mut dir = plan::DirPath::default();
         while fatal.get().is_none() && control.checkpoint() {
+            let Some(_slot) = SLOTS.take() else {
+                continue;
+            };
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(file) = plan.files.get(index) else {
                 break;
@@ -305,7 +366,10 @@ pub fn run(
         }
         report
     };
-    let workers = platform::worker_count(&plan.roots, operation).min(plan.files.len());
+    let workers = platform::worker_count(&plan.roots, operation);
+    #[cfg(test)]
+    let workers = tests::forced_workers().unwrap_or(workers);
+    let workers = workers.min(plan.files.len());
     std::thread::scope(|scope| {
         let extra: Vec<_> = (1..workers)
             .map(|_| {

@@ -2761,6 +2761,10 @@ fn settings_apply_at_once_and_are_saved() {
         s.excludes_edit.replace_text("*.zip, node_modules");
     });
     pump(&mut rt, 2);
+    click(&mut rt, "set-tasks-hdd-4");
+    click(&mut rt, "set-tasks-ssd-1");
+    let saved = crate::settings::Settings::load(&file);
+    assert_eq!((saved.tasks_ssd, saved.tasks_hdd), (1, 4));
     click(&mut rt, "set-excludes-edit");
     assert!(has_key(&rt, "set-excludes"));
     click(&mut rt, "settings-x");
@@ -2902,4 +2906,104 @@ fn many_selected_files_are_compared_with_running_tasks_quickly() {
     assert!(rt.state.jobs.conflict(["/a/77"]).is_some());
     assert!(rt.state.jobs.conflict(["/a/77/file/x"]).is_some());
     assert!(rt.state.jobs.conflict(["/a/7777777"]).is_none());
+}
+
+#[test]
+fn deleting_shrinks_and_resorts_the_folders_above() {
+    let dir = make_busy_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let (one, two) = (node(&rt, "one"), node(&rt, "two"));
+    let deep = node(&rt, "one/deep");
+    let root = rt.state.tree.as_ref().unwrap().root;
+    let before = rt.state.tree.as_ref().unwrap().node(root).size;
+    let place = |s: &State, id: u32| s.rows.iter().position(|r| r.node == id).unwrap();
+    assert!(place(&rt.state, one) < place(&rt.state, two));
+    let area = |s: &State, id: u32| {
+        let t = s.tiles.iter().find(|t| t.node == id).expect("tile");
+        t.rect.w * t.rect.h
+    };
+    let map_before = area(&rt.state, deep);
+
+    assert!(rt.state.request_delete_node(deep, true));
+    rt.state.confirm_delete();
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+    assert_eq!((tree.node(one).size, tree.node(one).files), (0, 0));
+    assert_eq!(tree.node(root).size, before / 2);
+    assert!(place(&rt.state, one) > place(&rt.state, two));
+    // The map keeps the place of what was deleted, in red, until the next scan.
+    assert!((area(&rt.state, deep) - map_before).abs() < 1.0);
+    assert_eq!(rt.state.extensions[0].files, 300);
+}
+
+#[test]
+fn free_space_and_files_deleted_elsewhere_are_noticed() {
+    let dir = make_busy_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let two = node(&rt, "two");
+    rt.state.headless_sync = false;
+    rt.state.drive_info = Some(crate::drives::DiskInfo { total: 1, free: 1 });
+    let wait = |rt: &mut Runtime<State>, what: &str, done: &dyn Fn(&State) -> bool| {
+        let start = Instant::now();
+        while !done(&rt.state) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            rt.frame(0.5);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait(&mut rt, "free space", &|s| s.drive_info.unwrap().total > 1);
+    for _ in 0..40 {
+        rt.frame(0.5);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(rt.state.deleted.is_empty());
+    fs::remove_dir_all(dir.path().join("two")).unwrap();
+    wait(&mut rt, "deleted elsewhere", &|s| s.is_deleted(two));
+    wait(&mut rt, "totals", &|s| {
+        s.tree.as_ref().unwrap().node(0).files == 300
+    });
+}
+
+/// A scan that never answers, as on a drive that is slow or stuck.
+fn stuck_scan(rt: &mut Runtime<State>) -> (CancelToken, impl Sized + use<>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = CancelToken::new();
+    let running = cancel.clone();
+    rt.update(move |s, _| {
+        s.scanning = true;
+        s.cancel = Some(running);
+        s.scan_rx = Some(rx);
+    });
+    (cancel, tx)
+}
+
+#[test]
+fn cancel_ends_a_scan_at_once() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+
+    // The results from before stay.
+    let (cancel, _tx) = stuck_scan(&mut rt);
+    pump(&mut rt, 2);
+    click(&mut rt, "cancel-scan");
+    assert!(cancel.is_cancelled() && !rt.state.scanning);
+    assert!(!has_key(&rt, "scanning-overlay"));
+    assert!(std::sync::Arc::ptr_eq(
+        &tree,
+        rt.state.tree.as_ref().unwrap()
+    ));
+    assert_eq!(rt.state.scan_error, None);
+
+    // Without results it is back to the start screen.
+    rt.update(|s, _| s.return_to_start());
+    let (cancel, _tx) = stuck_scan(&mut rt);
+    pump(&mut rt, 2);
+    click(&mut rt, "cancel-scan");
+    assert!(cancel.is_cancelled() && !rt.state.scanning);
+    assert!(!has_key(&rt, "scanning-overlay"));
+    assert_eq!(rt.state.scan_error.as_deref(), Some("Scan cancelled"));
 }

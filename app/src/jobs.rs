@@ -7,11 +7,13 @@
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, OnceLock};
 
 use rune::Waker;
-use saffron_engine::compress::{self, Backend, Excludes, Known, Operation, Plan, PlanOptions};
+use saffron_engine::compress::{
+    self, Backend, Excludes, Known, Operation, Plan, PlanOptions, Storage,
+};
 use saffron_engine::jobs::{Control, JobProgress, JobSnapshot, Phase};
 use saffron_engine::{CancelToken, Tree};
 
@@ -93,6 +95,9 @@ pub struct Facts {
     system_folders: bool,
 }
 
+/// The drives a compress task works on, once known.
+pub type Drives = Arc<OnceLock<Vec<(String, Storage)>>>;
+
 /// Work out what a compress task covers on a thread of its own, right away. A task that waits
 /// for its turn then holds only the finished list, not the whole scan. The answer is `None` when
 /// cancelled and an error when the drive can't do it.
@@ -102,13 +107,15 @@ pub fn prepare_compress(
     uncompress: bool,
     settings: &Settings,
     cancel: &CancelToken,
+    drives: &Drives,
     inline: bool,
 ) -> mpsc::Receiver<Result<Option<Prepared>, String>> {
     let (tx, rx) = mpsc::channel();
     let nodes: Vec<u32> = items.iter().map(|i| i.node).collect();
     let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-    let (settings, cancel) = (settings.clone(), cancel.clone());
+    let (settings, cancel, drives) = (settings.clone(), cancel.clone(), drives.clone());
     let work = move || {
+        let _ = drives.set(drives_of(&paths));
         let backend = support_for(&paths)?;
         if uncompress && !backend.can_uncompress() {
             return Err("Uncompressing on btrfs needs Linux 6.17 or later".to_string());
@@ -163,17 +170,32 @@ pub fn prepare_compress(
     rx
 }
 
+/// One path for each folder that entries are in: they are on one drive, except for a drive root.
+fn one_per_folder(paths: &[String]) -> impl Iterator<Item = &Path> {
+    let mut checked = HashSet::new();
+    paths
+        .iter()
+        .map(Path::new)
+        .filter(move |p| p.parent().is_none() || checked.insert(p.parent()))
+}
+
 fn support_for(paths: &[String]) -> Result<Backend, String> {
     let mut found = Err("Nothing to do".to_string());
-    let mut checked = HashSet::new();
-    for path in paths {
-        let path = Path::new(path);
-        // Entries of one folder are on one drive, except for a drive root itself.
-        if checked.insert(path.parent()) || path.parent().is_none() {
-            found = Ok(compress::support(path)?);
-        }
+    for path in one_per_folder(paths) {
+        found = Ok(compress::support(path)?);
     }
     found
+}
+
+fn drives_of(paths: &[String]) -> Vec<(String, Storage)> {
+    let mut drives: Vec<(String, Storage)> = Vec::new();
+    for path in one_per_folder(paths) {
+        let drive = compress::drive(path);
+        if !drives.contains(&drive) {
+            drives.push(drive);
+        }
+    }
+    drives
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,12 +207,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Jobs that would fight over the disk or the same files wait for each other.
-    fn lane(self) -> u8 {
-        match self {
-            Kind::Trash | Kind::Delete => 0,
-            Kind::Compress | Kind::Uncompress => 1,
-        }
+    fn compresses(self) -> bool {
+        matches!(self, Kind::Compress | Kind::Uncompress)
     }
 
     pub fn can_pause(self) -> bool {
@@ -251,6 +269,8 @@ pub struct Job {
     pub control: Control,
     /// Ends the preparation of a compress task.
     pub cancel: CancelToken,
+    /// For a compress task: where it works, which decides what it waits for.
+    pub drives: Drives,
     pub progress: JobProgress,
     pub status: Status,
     /// Last counters read for display.
@@ -278,6 +298,7 @@ impl Job {
             generation,
             control: Control::new(),
             cancel: CancelToken::new(),
+            drives: Drives::default(),
             progress: JobProgress::new(),
             status: Status::Queued(work),
             shown: JobSnapshot::default(),
@@ -340,7 +361,7 @@ impl Job {
         if matches!(self.status, Status::Queued(_)) {
             return match phase {
                 Phase::Stopping => "Stopping…".into(),
-                _ => "Waiting for the task before it".into(),
+                _ => "Waiting for its turn".into(),
             };
         }
         let p = &self.shown;
@@ -484,6 +505,8 @@ fn perform(work: Work, items: &[DeleteItem], control: &Control, progress: &JobPr
 pub struct Jobs {
     pub list: Vec<Job>,
     next_id: u64,
+    /// Compress tasks at once on an SSD and on a hard disk.
+    pub limits: (usize, usize),
 }
 
 /// Finished tasks kept in the list.
@@ -532,6 +555,38 @@ impl Jobs {
         self.list.retain(Job::is_active);
     }
 
+    /// Whether the job at `index` has to wait for earlier ones. Deleting goes one after another.
+    /// Compressing shares each drive with as many tasks as the settings allow.
+    fn must_wait(&self, index: usize) -> bool {
+        let job = &self.list[index];
+        let earlier = || {
+            self.list[..index]
+                .iter()
+                .filter(|o| o.is_active() && o.kind.compresses() == job.kind.compresses())
+        };
+        if !job.kind.compresses() {
+            return earlier().next().is_some();
+        }
+        // A paused task leaves its place to others.
+        let earlier = || earlier().filter(|o| o.control.phase() != Phase::Paused);
+        let Some(drives) = job.drives.get() else {
+            // Found out in a moment.
+            return earlier().next().is_some();
+        };
+        drives.iter().any(|(name, storage)| {
+            let limit = match storage {
+                Storage::Ssd => self.limits.0,
+                Storage::Hdd => self.limits.1,
+                Storage::OneTask => 1,
+            };
+            let here = earlier().filter(|o| match o.drives.get() {
+                Some(theirs) => theirs.iter().any(|(n, _)| n == name),
+                None => true,
+            });
+            here.count() >= limit.max(1)
+        })
+    }
+
     /// Start waiting jobs, refresh the counters and collect results. Returns the jobs that ended
     /// in this call, by position in `list`, and whether anything visible changed.
     pub fn poll(
@@ -545,10 +600,7 @@ impl Jobs {
         for i in 0..self.list.len() {
             let job = &self.list[i];
             if matches!(job.status, Status::Queued(_)) {
-                let lane = job.kind.lane();
-                let waits = self.list[..i]
-                    .iter()
-                    .any(|other| other.is_active() && other.kind.lane() == lane);
+                let waits = self.must_wait(i);
                 // A stopped job still starts, so it ends the same way as any other.
                 if !waits || job.control.is_stopped() {
                     self.list[i].start(waker.clone(), inline);
@@ -622,10 +674,16 @@ fn files(n: u64) -> String {
 
 fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
     match outcome {
-        Outcome::Crashed => (
-            End::Failed,
-            "Something went wrong inside Saffron. Press Scan to see what was done.".into(),
-        ),
+        Outcome::Crashed => {
+            let saved = match job.kind {
+                Kind::Compress if job.shown.saved > 0 => {
+                    format!("Saved {} this run", fmt_bytes(job.shown.saved as u64))
+                }
+                _ => String::new(),
+            };
+            let problem = "Something went wrong inside Saffron. Press Scan to see what was done.";
+            (End::Failed, join([saved, problem.into()]))
+        }
         Outcome::Refused(reason) => (End::Failed, reason.clone()),
         Outcome::Delete {
             removed,
@@ -670,12 +728,17 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
             let space = r.saved.unsigned_abs();
             let compressing = job.kind == Kind::Compress;
             if r.changed == 0 {
-                let trouble = r.fatal.is_some() || r.in_use + r.shared + r.denied + r.failed > 0;
+                let skipped = r.in_use + r.shared + r.denied + r.failed + r.special;
+                let trouble = r.fatal.is_some() || skipped > 0;
                 let already = facts.already + r.already > 0;
                 parts.push(match compressing {
                     _ if r.stopped => "Nothing was changed".into(),
-                    // Said below.
-                    _ if trouble => String::new(),
+                    // What was in the way is said below.
+                    true if trouble && already => {
+                        "Nothing more saved, the rest was compressed already".into()
+                    }
+                    true if trouble => "Nothing saved this run".into(),
+                    false if trouble => String::new(),
                     false => "Nothing here is compressed".into(),
                     true if already && r.incompressible == 0 => "Already compressed".into(),
                     true if already => "Nothing more to save".into(),
@@ -691,6 +754,10 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                     (true, true) => format!("Saved {} this run", fmt_bytes(space)),
                     (false, false) => format!("Now uses {} more", fmt_bytes(space)),
                     // Something else on the drive changed more than this did.
+                    (true, false) if r.measured_from_free_space => format!(
+                        "{} compressed, saving unknown (other programs used the drive)",
+                        files(r.changed)
+                    ),
                     _ if r.measured_from_free_space => files(r.changed),
                     (true, false) => format!("Uses {} more", fmt_bytes(space)),
                     (false, true) => format!("Uses {} less", fmt_bytes(space)),
@@ -707,7 +774,13 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                     }
                 }
             } else {
-                parts.push(files(r.changed));
+                parts.push(if compressing && !r.measured_from_free_space {
+                    "Nothing saved this run".into()
+                } else if compressing {
+                    format!("{} compressed, saving unknown", files(r.changed))
+                } else {
+                    files(r.changed)
+                });
             }
             if compressing && facts.games > 0 {
                 parts.push(match facts.games {
@@ -719,6 +792,7 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                 (r.in_use, "in use"),
                 (r.shared, "shared with a snapshot or copy"),
                 (r.denied, "no permission"),
+                (r.special, "read-only"),
                 (r.failed, "failed"),
             ] {
                 if n > 0 {
@@ -745,4 +819,89 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
 fn join(parts: impl IntoIterator<Item = String>) -> String {
     let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     parts.join("  ·  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_results_always_say_what_was_saved() {
+        let job = Job::new(
+            Kind::Compress,
+            Vec::new(),
+            0,
+            Work::Delete { permanent: false },
+        );
+        let text = |set: &dyn Fn(&mut compress::Report, &mut Facts)| {
+            let (mut r, mut f) = (compress::Report::default(), Facts::default());
+            (f.size, f.on_disk, f.planned) = (10 << 30, 10 << 30, 5);
+            set(&mut r, &mut f);
+            summarize(&job, &Outcome::Compress(r, f)).1
+        };
+        // One file skipped, for any reason, does not hide the number.
+        for set in [
+            (|r| r.in_use = 1) as fn(&mut compress::Report),
+            |r| r.denied = 1,
+            |r| r.special = 1,
+            |r| r.failed = 1,
+            |r| r.fatal = Some("The drive is full".into()),
+            |r| r.stopped = true,
+        ] {
+            let t = text(&|r, _| {
+                (r.changed, r.saved) = (4, 1 << 30);
+                set(r);
+            });
+            assert!(t.starts_with("Saved 1.00 GB this run"), "{t}");
+        }
+        let t = text(&|r, _| r.in_use = 1);
+        assert!(t.starts_with("Nothing saved this run  ·  1 in use"), "{t}");
+        let t = text(&|r, f| (r.in_use, f.already) = (1, 9));
+        assert!(t.starts_with("Nothing more saved"), "{t}");
+        assert_eq!(text(&|_, f| f.already = 9), "Already compressed");
+        assert_eq!(text(&|r, _| r.changed = 2), "Nothing saved this run");
+        let t = text(&|r, _| (r.changed, r.measured_from_free_space) = (2, true));
+        assert!(t.contains("2 files compressed, saving unknown"), "{t}");
+    }
+
+    #[test]
+    fn compress_tasks_share_a_drive_up_to_the_limit() {
+        let mut jobs = Jobs {
+            limits: (3, 1),
+            ..Default::default()
+        };
+        let mut senders = Vec::new();
+        let mut add = |jobs: &mut Jobs, name: &str, storage| {
+            let (tx, ready) = mpsc::channel();
+            senders.push(tx);
+            let work = Work::Compress { ready, known: None };
+            let job = Job::new(Kind::Compress, Vec::new(), 0, work);
+            job.drives.set(vec![(name.to_string(), storage)]).unwrap();
+            jobs.add(job)
+        };
+        for _ in 0..4 {
+            add(&mut jobs, "c", Storage::Ssd);
+        }
+        for _ in 0..2 {
+            add(&mut jobs, "d", Storage::Hdd);
+        }
+        for _ in 0..2 {
+            add(&mut jobs, "btrfs", Storage::OneTask);
+        }
+        jobs.poll(0.0, &None, false);
+        let running = |jobs: &Jobs| jobs.list.iter().map(Job::is_running).collect::<Vec<_>>();
+        let (y, n) = (true, false);
+        assert_eq!(running(&jobs), [y, y, y, n, y, n, y, n]);
+        // A higher limit counts at once.
+        jobs.limits = (5, 2);
+        jobs.poll(0.0, &None, false);
+        assert_eq!(running(&jobs), [y, y, y, y, y, y, y, n]);
+        // All end once the preparation is gone.
+        senders.clear();
+        let start = std::time::Instant::now();
+        while jobs.is_busy() {
+            assert!(start.elapsed().as_secs() < 10);
+            jobs.poll(0.0, &None, false);
+        }
+    }
 }

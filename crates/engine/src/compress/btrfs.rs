@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::jobs::Control;
 
-use super::{Backend, Codec, Context, FileResult, Operation, Plan, worth_compressing};
+use super::{Backend, Codec, Context, FileResult, Operation, Plan, Storage, worth_compressing};
 
 const BTRFS_MAGIC: i64 = 0x9123_683E;
 
@@ -169,6 +169,11 @@ pub fn prepare_folders(plan: &Plan, operation: Operation, control: &Control) {
         }
         set_property(&folder, codec);
     }
+}
+
+/// Subvolumes count as drives of their own but share the space, so all btrfs is one.
+pub fn drive(_path: &Path) -> (String, Storage) {
+    ("btrfs".into(), Storage::OneTask)
 }
 
 pub fn worker_count(_roots: &[PathBuf], _operation: Operation) -> usize {

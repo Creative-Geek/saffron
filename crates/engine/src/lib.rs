@@ -88,7 +88,7 @@ pub struct Scan {
     pub unreadable: Vec<String>,
     /// Mounted filesystems below the root that the walk left out.
     pub skipped_mounts: Vec<String>,
-    /// True when [`ScanOptions::cancel`] interrupted the scan; the tree is partial but valid.
+    /// True when [`ScanOptions::cancel`] interrupted the scan; the tree is partial or empty.
     pub cancelled: bool,
     /// Why the MFT path was not taken when `Method::Auto` fell back to walking.
     pub fallback_reason: Option<String>,

@@ -231,7 +231,7 @@ pub fn loose_file_stats(tree: &Tree, folder: u32) -> LooseStats {
     let mut out = LooseStats::default();
     for c in tree.children(folder) {
         let n = tree.node(c);
-        if !n.is_dir {
+        if !n.is_dir && !n.is_removed() {
             out.files += 1;
             out.size = out.size.saturating_add(n.size);
             out.allocated = out.allocated.saturating_add(n.allocated);
@@ -386,7 +386,7 @@ pub struct State {
     pub properties_node: Option<u32>,
     pub confirm_delete: Option<DeleteConfirm>,
     /// Nodes whose files/folders were deleted since the last scan. They stay in the tree
-    /// crossed out and their treemap tiles are painted red until a refresh (Scan) replaces
+    /// crossed out and their treemap tiles are outlined in red until a refresh (Scan) replaces
     /// the tree without rescanning on delete.
     pub deleted: HashSet<u32>,
     pub toast: Option<(String, f64)>,
@@ -451,6 +451,13 @@ pub struct State {
     gone_while_scanning: Vec<String>,
     /// On-disk sizes measured by a compress task, waiting to go into the tree of that scan.
     new_sizes: Vec<(u64, Vec<(u32, u64)>)>,
+    /// Deleted entries that still count towards the folders above them, waiting like `new_sizes`.
+    to_remove: Vec<u32>,
+    /// What folders lost to deleted entries, (size, allocated). The map keeps their place, in
+    /// red, until the next scan.
+    lost: Arc<HashMap<u32, (u64, u64)>>,
+    /// Looks at the free space and at the listed entries every few seconds.
+    watch: ops::Watch,
     /// The user wants to close the window while tasks run.
     pub confirm_close: bool,
     /// Tasks were told to stop; the window closes after the last one.
@@ -600,6 +607,9 @@ impl State {
             gone_tasks: Vec::new(),
             gone_while_scanning: Vec::new(),
             new_sizes: Vec::new(),
+            to_remove: Vec::new(),
+            lost: Arc::default(),
+            watch: ops::Watch::default(),
             confirm_close: false,
             closing: false,
             settings: Settings::default(),
@@ -802,6 +812,8 @@ impl State {
             total: d.total,
             free: d.free,
         });
+        // The list of drives may be old.
+        self.watch_soon();
         self.picker_open = false;
         self.scan_error = None;
     }
@@ -945,13 +957,9 @@ impl State {
     /// Leave the results view and return to the Ready-to-Scan screen with the current target
     /// preselected (no scan starts until the user clicks Scan).
     pub fn return_to_start(&mut self) {
-        if self.scanning {
-            self.cancel_scan();
-        }
+        self.abandon_scan();
         self.scanning = false;
         self.needs_scan = false;
-        self.cancel = None;
-        self.scan_rx = None;
         self.export_rx = None;
         self.start_source = None;
         self.progress = None;
@@ -978,6 +986,7 @@ impl State {
         self.properties_node = None;
         self.confirm_delete = None;
         self.deleted.clear();
+        self.forget_removed();
         self.multi = None;
         self.anchor = None;
         self.selected_group = false;
@@ -1070,11 +1079,7 @@ impl State {
 
     /// Start a scan on a background thread. Requires [`State::waker`] set from `AppSpec::setup`.
     pub fn start_scan(&mut self) {
-        if self.scanning {
-            if let Some(c) = &self.cancel {
-                c.cancel();
-            }
-        }
+        self.abandon_scan();
         let progress = Progress::new();
         let cancel = CancelToken::new();
         let opts = ScanOptions {
@@ -1113,9 +1118,30 @@ impl State {
         self.scan_rx = Some(rx);
     }
 
+    /// Give the window back at once. The scan notices by itself soon after, which can take a
+    /// while when the drive is slow to answer.
     pub fn cancel_scan(&mut self) {
-        if let Some(c) = &self.cancel {
+        if !self.scanning {
+            return;
+        }
+        self.abandon_scan();
+        self.scanning = false;
+        self.progress = None;
+        self.pending_path = None;
+        if self.tree.is_none() {
+            self.scan_error = Some("Scan cancelled".into());
+        }
+        crate::logging::log_line("INFO", "scan cancelled");
+    }
+
+    /// Stop the running scan and ignore whatever it still delivers.
+    fn abandon_scan(&mut self) {
+        if let Some(c) = self.cancel.take() {
             c.cancel();
+        }
+        // It may hold a finished scan already.
+        if let Some(rx) = self.scan_rx.take() {
+            drop_later(rx);
         }
     }
 
@@ -1150,6 +1176,7 @@ impl State {
         self.properties_node = None;
         self.confirm_delete = None;
         self.deleted.clear();
+        self.forget_removed();
         self.multi = None;
         self.anchor = None;
         self.selected_group = false;
@@ -1220,6 +1247,7 @@ impl State {
         self.map_dirty = true;
         self.rebuild_map_if_ready();
         self.check_compress_support();
+        self.watch_soon();
         self.toast = Some((self.scan_summary(), self.now + 8.0));
         let gone = std::mem::take(&mut self.gone_while_scanning);
         self.check_gone(gone);
@@ -1244,6 +1272,7 @@ impl State {
         }
         changed |= self.poll_compress();
         changed |= self.poll_jobs();
+        changed |= self.poll_watch();
 
         if let Some(f) = &mut self.flight {
             let start = *f.start.get_or_insert(now);
@@ -2692,7 +2721,7 @@ impl State {
         }
     }
 
-    /// Recolor the cached treemap raster with red tiles for marked-deleted entries without
+    /// Redraw the cached treemap raster with a red outline around marked-deleted entries without
     /// re-laying out or rescanning.
     pub fn refresh_map_marks(&mut self) {
         let Some(tree) = self.tree.clone() else {
@@ -2796,8 +2825,8 @@ impl State {
         };
         self.map_dirty = false;
         let (w, h, basis, depth) = (self.map_w, self.map_h, self.basis, self.depth);
-        let deleted = self.deleted.clone();
-        let work = move || build_map(&tree, w, h, basis, depth, &deleted);
+        let (deleted, lost) = (self.deleted.clone(), self.lost.clone());
+        let work = move || build_map(&tree, w, h, basis, depth, &deleted, &lost);
         if self.headless_sync {
             self.apply_map(work());
         } else {
@@ -2986,6 +3015,7 @@ impl State {
 }
 
 /// Lay out and draw the treemap.
+#[allow(clippy::too_many_arguments)]
 fn build_map(
     tree: &Tree,
     w: f32,
@@ -2993,6 +3023,7 @@ fn build_map(
     basis: Basis,
     depth: DepthMode,
     deleted: &HashSet<u32>,
+    lost: &HashMap<u32, (u64, u64)>,
 ) -> MapView {
     let opts = LayoutOptions {
         allocated: basis == Basis::Allocated,
@@ -3003,7 +3034,7 @@ fn build_map(
     };
     let (fw, fh) = (f64::from(w), f64::from(h));
     let t0 = Instant::now();
-    let tiles = treemap::layout(tree, tree.root, fw, fh, &opts);
+    let tiles = treemap::layout_with(tree, tree.root, fw, fh, &opts, lost);
     let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
     let raster = treemap::rasterize_marked(tree, &tiles, fw, fh, RASTER_SCALE, &|node| {

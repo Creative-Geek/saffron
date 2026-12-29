@@ -370,3 +370,56 @@ fn whole_drive_scan_sees(sub: &Path) {
     assert!(plan(false).file_count() <= 2);
     assert!(plan(true).file_count() >= 11);
 }
+
+static FORCED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn forced_workers() -> Option<usize> {
+    Some(FORCED_WORKERS.load(Ordering::Relaxed)).filter(|&n| n > 0)
+}
+
+/// How long real folders take with different numbers of files at once:
+/// `SAFFRON_BENCH=<dir>;<dir> cargo test --release -p saffron-engine worker_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn worker_bench() {
+    let dirs = std::env::var("SAFFRON_BENCH").unwrap();
+    for dir in dirs.split(';') {
+        println!("{dir}: default {}", {
+            let op = Operation::Compress {
+                codec: Codec::Lzx,
+                new_files: false,
+            };
+            platform::worker_count(&[dir.into()], op)
+        });
+        for codec in [Codec::Lzx, Codec::Xpress8k] {
+            for workers in [1, 2, 4, 8, 1] {
+                let opts = PlanOptions {
+                    include_direct_storage: true,
+                    ..Default::default()
+                };
+                let p = plan_all(&scan_dir(Path::new(dir)), &opts);
+                FORCED_WORKERS.store(workers, Ordering::Relaxed);
+                let op = Operation::Compress {
+                    codec,
+                    new_files: false,
+                };
+                let go = |op| {
+                    let start = std::time::Instant::now();
+                    let (c, jp) = (Control::new(), JobProgress::new());
+                    let r = run(&p, op, &Known::default(), &c, &jp);
+                    (r, start.elapsed().as_secs_f64())
+                };
+                let (r, secs) = go(op);
+                println!(
+                    "{codec:?} x{workers}: {secs:.1} s, {} of {} files, {} MB, saved {} MB",
+                    r.changed,
+                    p.files.len(),
+                    p.bytes >> 20,
+                    r.saved >> 20
+                );
+                go(Operation::Uncompress);
+            }
+        }
+    }
+    FORCED_WORKERS.store(0, Ordering::Relaxed);
+}

@@ -244,7 +244,7 @@ impl MftSource for NtfsVolume {
         (self.mft_valid_bytes > 0).then_some(self.mft_valid_bytes)
     }
 
-    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()> {
+    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf) -> bool) -> io::Result<()> {
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -321,7 +321,10 @@ impl MftSource for NtfsVolume {
                     }
                     if !buf.is_empty() {
                         let n = (buf.len() / rs) as u64;
-                        sink(record, buf);
+                        if !sink(record, buf) {
+                            next_job.store(usize::MAX / 2, Ordering::Relaxed);
+                            return Ok(());
+                        }
                         record += n;
                     }
                 }

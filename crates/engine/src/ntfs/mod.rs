@@ -205,8 +205,8 @@ pub trait MftSource {
     fn total_bytes_hint(&self) -> Option<u64> {
         None
     }
-    /// Call `sink(first_record, bytes)` for each chunk, in MFT order.
-    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()>;
+    /// Call `sink(first_record, bytes)` for each chunk, in MFT order, until it returns false.
+    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf) -> bool) -> io::Result<()>;
 }
 
 /// Read a source with I/O on a background thread overlapped with parallel parsing.
@@ -220,8 +220,7 @@ pub fn scan_source<S: MftSource + Send>(
 }
 
 /// Like [`scan_source`], with cancellation and progress reporting.
-/// Returns `(tree, stats, cancelled)`; on cancellation the partially parsed records still
-/// produce a valid (partial) tree.
+/// Returns `(tree, stats, cancelled)`; on cancellation the tree is empty.
 pub fn scan_source_with<S: MftSource + Send>(
     source: S,
     root_name: &str,
@@ -247,9 +246,8 @@ pub fn scan_source_with<S: MftSource + Send>(
     std::thread::scope(|scope| -> io::Result<()> {
         let reader = scope.spawn(move || {
             let mut source = source;
-            source.read_chunks(&mut |first, buf| {
-                let _ = tx.send((first, buf));
-            })
+            // Nobody receives any more once the scan is cancelled.
+            source.read_chunks(&mut |first, buf| tx.send((first, buf)).is_ok())
         });
         for (first, mut buf) in rx {
             stats.bytes_read += buf.len() as u64;
@@ -258,9 +256,8 @@ pub fn scan_source_with<S: MftSource + Send>(
                 p.add_io_bytes(buf.len() as u64);
             }
             if cancel.is_cancelled() {
-                // Drain the reader so it can finish its current pass without parsing more.
                 cancelled = true;
-                continue;
+                break;
             }
             let (mut parsed, corrupt) = parse_chunk(&mut buf, record_size, first, cluster_size);
             stats.records_corrupt += corrupt;
@@ -299,7 +296,11 @@ pub fn scan_source_with<S: MftSource + Send>(
         }
         reader.join().expect("MFT reader thread panicked")
     })?;
-    if !cancelled && !records.iter().any(|r| r.record == ROOT_RECORD) {
+    if cancelled || cancel.is_cancelled() {
+        // Parts of a file table give no useful tree, and building one takes seconds.
+        return Ok((Tree::with_root(root_name), stats, true));
+    }
+    if !records.iter().any(|r| r.record == ROOT_RECORD) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MFT root directory record (5) not found",
@@ -313,7 +314,7 @@ pub fn scan_source_with<S: MftSource + Send>(
         let root = tree.node(tree.root);
         p.set_counts(root.files, root.dirs, root.size, root.allocated);
     }
-    Ok((tree, stats, cancelled))
+    Ok((tree, stats, false))
 }
 
 pub(crate) const CHUNK_BYTES: usize = 16 << 20;
@@ -382,7 +383,7 @@ impl MftSource for MftFile {
             .map(|m| m.len())
             .filter(|&n| n > 0)
     }
-    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()> {
+    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf) -> bool) -> io::Result<()> {
         let chunk = CHUNK_BYTES / self.record_size * self.record_size;
         let mut record = 0u64;
         loop {
@@ -399,7 +400,9 @@ impl MftSource for MftFile {
                 return Ok(());
             }
             let n = (buf.len() / self.record_size) as u64;
-            sink(record, buf);
+            if !sink(record, buf) {
+                return Ok(());
+            }
             record += n;
         }
     }
@@ -417,6 +420,7 @@ pub fn dump_source<S: MftSource>(mut source: S, out: &Path) -> io::Result<u64> {
                 Err(e) => err = Some(e),
             }
         }
+        err.is_none()
     })?;
     if let Some(e) = err {
         return Err(e);
@@ -613,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_source_cancellation_returns_partial_tree() {
+    fn cancelled_scan_stops_reading() {
         let dir = std::env::temp_dir().join(format!("treemap-cancel-{}.mft", std::process::id()));
         std::fs::write(&dir, synthetic_mft()).unwrap();
         let source = MftFile::open(&dir).unwrap();
@@ -633,5 +637,37 @@ mod tests {
         // No chunks were parsed after cancellation; an empty partial tree is returned.
         assert!(tree.node(tree.root).files == 0);
         assert_eq!(stats.bytes_read, 43 * 1024);
+    }
+
+    #[test]
+    fn cancelling_does_not_read_the_rest_of_the_drive() {
+        /// Never ends unless told to.
+        struct Endless(CancelToken);
+        impl MftSource for Endless {
+            fn record_size(&self) -> usize {
+                RECORD_SIZE
+            }
+            fn cluster_size(&self) -> u64 {
+                4096
+            }
+            fn read_chunks(
+                &mut self,
+                sink: &mut dyn FnMut(u64, AlignedBuf) -> bool,
+            ) -> io::Result<()> {
+                let mut n = 0;
+                while sink(n, AlignedBuf::zeroed(RECORD_SIZE)) {
+                    n += 1;
+                    if n == 20 {
+                        self.0.cancel();
+                    }
+                }
+                Ok(())
+            }
+        }
+        let cancel = CancelToken::new();
+        let source = Endless(cancel.clone());
+        let (_, _, cancelled) =
+            scan_source_with(source, "C:\\", HardLinks::CountOnce, &cancel, None).unwrap();
+        assert!(cancelled);
     }
 }

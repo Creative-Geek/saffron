@@ -156,6 +156,9 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             300
         }));
     }
+    if let Some(secs) = s.next_watch() {
+        tx.wake_after(std::time::Duration::from_secs_f64(secs));
+    }
     s.poll_close(tx);
     if s.tip.is_some() && !s.tip_shown {
         tx.wake_after(std::time::Duration::from_millis(60));
@@ -443,8 +446,9 @@ fn scene_deleted(s: &mut State) {
     let target = s.cur_folder;
     let root = s.tree.as_ref().map(|t| t.root).unwrap_or(0);
     if target != root {
-        s.deleted.insert(target);
-        s.refresh_map_marks();
+        s.mark_deleted(vec![target]);
+        s.tick(s.now);
+        s.reveal_node_sync(root);
     }
 }
 
