@@ -957,13 +957,9 @@ impl State {
     /// Leave the results view and return to the Ready-to-Scan screen with the current target
     /// preselected (no scan starts until the user clicks Scan).
     pub fn return_to_start(&mut self) {
-        if self.scanning {
-            self.cancel_scan();
-        }
+        self.abandon_scan();
         self.scanning = false;
         self.needs_scan = false;
-        self.cancel = None;
-        self.scan_rx = None;
         self.export_rx = None;
         self.start_source = None;
         self.progress = None;
@@ -1083,11 +1079,7 @@ impl State {
 
     /// Start a scan on a background thread. Requires [`State::waker`] set from `AppSpec::setup`.
     pub fn start_scan(&mut self) {
-        if self.scanning {
-            if let Some(c) = &self.cancel {
-                c.cancel();
-            }
-        }
+        self.abandon_scan();
         let progress = Progress::new();
         let cancel = CancelToken::new();
         let opts = ScanOptions {
@@ -1126,9 +1118,30 @@ impl State {
         self.scan_rx = Some(rx);
     }
 
+    /// Give the window back at once. The scan notices by itself soon after, which can take a
+    /// while when the drive is slow to answer.
     pub fn cancel_scan(&mut self) {
-        if let Some(c) = &self.cancel {
+        if !self.scanning {
+            return;
+        }
+        self.abandon_scan();
+        self.scanning = false;
+        self.progress = None;
+        self.pending_path = None;
+        if self.tree.is_none() {
+            self.scan_error = Some("Scan cancelled".into());
+        }
+        crate::logging::log_line("INFO", "scan cancelled");
+    }
+
+    /// Stop the running scan and ignore whatever it still delivers.
+    fn abandon_scan(&mut self) {
+        if let Some(c) = self.cancel.take() {
             c.cancel();
+        }
+        // It may hold a finished scan already.
+        if let Some(rx) = self.scan_rx.take() {
+            drop_later(rx);
         }
     }
 

@@ -73,7 +73,7 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ## Download
 
-**Saffron v2.0.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
+**Saffron v2.1.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
 
 - Windows: `saffron-windows-x86_64.exe` (app), `saffron-cli-windows-x86_64.exe` (Saffron CLI)
 - Linux: `saffron-linux-x86_64` (app), `saffron-cli-linux-x86_64` (Saffron CLI)

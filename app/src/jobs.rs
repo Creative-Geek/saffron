@@ -792,7 +792,7 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                 (r.in_use, "in use"),
                 (r.shared, "shared with a snapshot or copy"),
                 (r.denied, "no permission"),
-                (r.special, "read-only, system or cloud-only"),
+                (r.special, "read-only"),
                 (r.failed, "failed"),
             ] {
                 if n > 0 {

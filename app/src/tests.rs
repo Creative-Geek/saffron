@@ -2965,3 +2965,45 @@ fn free_space_and_files_deleted_elsewhere_are_noticed() {
         s.tree.as_ref().unwrap().node(0).files == 300
     });
 }
+
+/// A scan that never answers, as on a drive that is slow or stuck.
+fn stuck_scan(rt: &mut Runtime<State>) -> (CancelToken, impl Sized + use<>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = CancelToken::new();
+    let running = cancel.clone();
+    rt.update(move |s, _| {
+        s.scanning = true;
+        s.cancel = Some(running);
+        s.scan_rx = Some(rx);
+    });
+    (cancel, tx)
+}
+
+#[test]
+fn cancel_ends_a_scan_at_once() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+
+    // The results from before stay.
+    let (cancel, _tx) = stuck_scan(&mut rt);
+    pump(&mut rt, 2);
+    click(&mut rt, "cancel-scan");
+    assert!(cancel.is_cancelled() && !rt.state.scanning);
+    assert!(!has_key(&rt, "scanning-overlay"));
+    assert!(std::sync::Arc::ptr_eq(
+        &tree,
+        rt.state.tree.as_ref().unwrap()
+    ));
+    assert_eq!(rt.state.scan_error, None);
+
+    // Without results it is back to the start screen.
+    rt.update(|s, _| s.return_to_start());
+    let (cancel, _tx) = stuck_scan(&mut rt);
+    pump(&mut rt, 2);
+    click(&mut rt, "cancel-scan");
+    assert!(cancel.is_cancelled() && !rt.state.scanning);
+    assert!(!has_key(&rt, "scanning-overlay"));
+    assert_eq!(rt.state.scan_error.as_deref(), Some("Scan cancelled"));
+}

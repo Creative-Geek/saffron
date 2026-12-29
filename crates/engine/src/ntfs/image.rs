@@ -123,7 +123,7 @@ impl MftSource for NtfsImage {
         (total > 0).then_some(total)
     }
 
-    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf)) -> io::Result<()> {
+    fn read_chunks(&mut self, sink: &mut dyn FnMut(u64, AlignedBuf) -> bool) -> io::Result<()> {
         let rs = self.record_size;
         let cluster = self.cluster_size;
         let target_batch = (CHUNK_BYTES / rs).max(64) * rs;
@@ -148,7 +148,9 @@ impl MftSource for NtfsImage {
                     let whole = pending.len() / rs * rs;
                     let mut buf = AlignedBuf::zeroed(whole);
                     buf[..whole].copy_from_slice(&pending[..whole]);
-                    sink(next_record, buf);
+                    if !sink(next_record, buf) {
+                        return Ok(());
+                    }
                     next_record += (whole / rs) as u64;
                     pending.drain(..whole);
                 }
