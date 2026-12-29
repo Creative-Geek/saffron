@@ -10,7 +10,7 @@ use saffron_engine::{CancelToken, Tree};
 
 use super::{DeleteItem, Install, ScanSource, State};
 use crate::drives::{self, DiskInfo};
-use crate::jobs::{End, Job, Kind, Outcome, Poll, Status, Task, Work, prepare_compress};
+use crate::jobs::{Drives, End, Job, Kind, Outcome, Poll, Status, Task, Work, prepare_compress};
 use crate::settings::Settings;
 
 /// Whether this system has file compression Saffron can use at all.
@@ -165,6 +165,7 @@ impl State {
 
     /// Advance all tasks and apply finished ones. Returns true when something visible changed.
     pub(super) fn poll_jobs(&mut self) -> bool {
+        self.jobs.limits = (self.settings.tasks_ssd, self.settings.tasks_hdd);
         let (ended, mut changed) = self.jobs.poll(self.now, &self.waker, self.headless_sync);
         for (index, outcome) in ended {
             self.watch_soon();
@@ -185,7 +186,7 @@ impl State {
         changed | self.apply_changes()
     }
 
-    fn mark_deleted(&mut self, nodes: Vec<u32>) {
+    pub fn mark_deleted(&mut self, nodes: Vec<u32>) {
         if !nodes.is_empty() {
             self.to_remove.extend(&nodes);
             self.deleted.extend(nodes);
@@ -512,6 +513,7 @@ impl State {
             Kind::Compress
         };
         let cancel = CancelToken::new();
+        let drives = Drives::default();
         let work = Work::Compress {
             ready: prepare_compress(
                 tree,
@@ -519,12 +521,14 @@ impl State {
                 uncompress,
                 &self.settings,
                 &cancel,
+                &drives,
                 self.headless_sync,
             ),
             known: crate::settings::known_path().filter(|_| !self.headless_sync),
         };
         let mut job = Job::new(kind, items, self.generation, work);
         job.cancel = cancel;
+        job.drives = drives;
         let from = menu.map_or((self.win_w / 2.0, self.win_h / 2.0), |m| (m.x, m.y));
         let stop = job.cancel.clone();
         if self.start_job(job, from).is_none() {

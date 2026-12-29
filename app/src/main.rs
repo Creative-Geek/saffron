@@ -446,8 +446,9 @@ fn scene_deleted(s: &mut State) {
     let target = s.cur_folder;
     let root = s.tree.as_ref().map(|t| t.root).unwrap_or(0);
     if target != root {
-        s.deleted.insert(target);
-        s.refresh_map_marks();
+        s.mark_deleted(vec![target]);
+        s.tick(s.now);
+        s.reveal_node_sync(root);
     }
 }
 

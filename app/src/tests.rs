@@ -2761,6 +2761,10 @@ fn settings_apply_at_once_and_are_saved() {
         s.excludes_edit.replace_text("*.zip, node_modules");
     });
     pump(&mut rt, 2);
+    click(&mut rt, "set-tasks-hdd-4");
+    click(&mut rt, "set-tasks-ssd-1");
+    let saved = crate::settings::Settings::load(&file);
+    assert_eq!((saved.tasks_ssd, saved.tasks_hdd), (1, 4));
     click(&mut rt, "set-excludes-edit");
     assert!(has_key(&rt, "set-excludes"));
     click(&mut rt, "settings-x");

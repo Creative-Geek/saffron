@@ -13,7 +13,9 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::*;
 
-use super::{Backend, Codec, Context, FileResult, Operation, Plan, plan, worth_compressing};
+use super::{
+    Backend, Codec, Context, FileResult, Operation, Plan, Storage, plan, worth_compressing,
+};
 use crate::jobs::Control;
 use crate::walk::win::{compressed_size, wide};
 
@@ -121,24 +123,38 @@ fn has_seek_penalty(root: &[u16]) -> Option<bool> {
     (ok != 0 && bytes as usize >= needed).then_some(result.IncursSeekPenalty)
 }
 
-/// One file at a time on hard disks and unknown storage; a few at once on SSDs. Windows already
-/// spreads LZX work over several cores.
-pub fn worker_count(roots: &[PathBuf], operation: Operation) -> usize {
-    let cap = match operation {
-        Operation::Compress {
-            codec: Codec::Lzx, ..
-        } => 2,
-        _ => 4,
+pub fn drive(path: &Path) -> (String, Storage) {
+    let Some(root) = volume_root(path) else {
+        return (String::new(), Storage::Hdd);
     };
+    let storage = if has_seek_penalty(&root) == Some(false) {
+        Storage::Ssd
+    } else {
+        Storage::Hdd
+    };
+    (String::from_utf16_lossy(&root).to_lowercase(), storage)
+}
+
+/// Files of one task to work on at once. Other tasks add theirs, up to what the processor can
+/// take. Hard disks get fewer, because every file is a seek; LZX is slow enough for two.
+pub fn worker_count(roots: &[PathBuf], operation: Operation) -> usize {
+    let lzx = matches!(
+        operation,
+        Operation::Compress {
+            codec: Codec::Lzx,
+            ..
+        }
+    );
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let volumes: Option<HashSet<Vec<u16>>> = roots.iter().map(|p| volume_root(p)).collect();
     let fast =
         |volumes: HashSet<Vec<u16>>| volumes.iter().all(|v| has_seek_penalty(v) == Some(false));
-    if cpus <= 2 || !volumes.is_some_and(fast) {
-        1
-    } else {
-        (cpus - 1).min(cap)
-    }
+    let most = match volumes.is_some_and(fast) {
+        true => 4,
+        false if lzx => 2,
+        false => 1,
+    };
+    cpus.min(most)
 }
 
 fn classify(error: io::Error) -> FileResult {

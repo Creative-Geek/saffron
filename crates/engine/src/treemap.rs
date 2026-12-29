@@ -272,9 +272,13 @@ fn extension_of(name: &str) -> &str {
 /// Curated folder hues: warm earth/forest/plum tones instead of full-circle random hues, so the
 /// map doesn't drown in random cyan/blue folder blocks.
 const FOLDER_HUES: [f32; 8] = [46.0, 78.0, 98.0, 26.0, 338.0, 8.0, 142.0, 268.0];
+/// Outline of deleted entries. No file colour comes near it.
+const DELETED_RGB: [u8; 4] = [255, 52, 44, 255];
+const DELETED_LINE: f64 = 3.0;
+
 /// Curated file-type hues: distinct, saturated everyday colors cycling by extension.
 const FILE_HUES: [f32; 12] = [
-    4.0, 26.0, 44.0, 72.0, 104.0, 142.0, 168.0, 196.0, 222.0, 250.0, 286.0, 326.0,
+    306.0, 26.0, 44.0, 72.0, 104.0, 142.0, 168.0, 196.0, 222.0, 250.0, 286.0, 326.0,
 ];
 
 /// Fill colour for a tile: folders are dark desaturated tiles tinted from a curated warm/earth
@@ -341,8 +345,8 @@ pub fn rasterize(tree: &Tree, tiles: &[Tile], w_pt: f64, h_pt: f64, scale: f32) 
     rasterize_marked(tree, tiles, w_pt, h_pt, scale, &|_| false)
 }
 
-/// Like [`rasterize`], but tiles whose node index satisfies `marked` are painted red (used to
-/// mark deleted entries on the map without rescanning). Descendant tiles are expected to be
+/// Like [`rasterize`], but tiles whose node index satisfies `marked` are darkened and
+/// outlined in red (used to mark deleted entries on the map without rescanning). Descendant tiles are expected to be
 /// marked by the caller as well when a deleted folder is involved.
 pub fn rasterize_marked(
     tree: &Tree,
@@ -373,15 +377,11 @@ pub fn rasterize_marked(
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        let [r8, g8, b8] = if marked(tile.node) {
-            if tree.node(tile.node).is_dir {
-                [146, 30, 30]
-            } else {
-                [222, 54, 48]
-            }
-        } else {
-            tile_rgb(tree, tile)
-        };
+        let mut color = tile_rgb(tree, tile);
+        if marked(tile.node) {
+            color = color.map(|c| (f32::from(c) * 0.4) as u8);
+        }
+        let [r8, g8, b8] = color;
         fill_rect(&mut rgba, pw, x0, y0, x1, y1, [r8, g8, b8, 255]);
     }
     // Folder header bands: blend rgba(8,10,14,0.34) over the painted tiles.
@@ -403,6 +403,28 @@ pub fn rasterize_marked(
             continue;
         }
         blend_rect(&mut rgba, pw, x0, y0, x1, y1, [8, 10, 14], 0.34);
+    }
+    // One line around each deleted entry, not around everything that was in it.
+    for tile in tiles {
+        if !marked(tile.node) || marked(tile.parent) {
+            continue;
+        }
+        let r = tile.rect;
+        let px = |v: f64, max: u32| (v * scale as f64).round().clamp(0.0, f64::from(max)) as u32;
+        let (x0, x1) = (px(r.x, pw), px(r.x + r.w - 0.8, pw));
+        let (y0, y1) = (px(r.y, ph), px(r.y + r.h - 0.8, ph));
+        let line = (DELETED_LINE.min(r.w / 3.0).min(r.h / 3.0) * scale as f64).ceil() as u32;
+        let (x1, y1) = (x1.max((x0 + 1).min(pw)), y1.max((y0 + 1).min(ph)));
+        let (left, right) = ((x0 + line).min(x1), x1.saturating_sub(line).max(x0));
+        let (top, bottom) = ((y0 + line).min(y1), y1.saturating_sub(line).max(y0));
+        for (x0, y0, x1, y1) in [
+            (x0, y0, x1, top),
+            (x0, bottom, x1, y1),
+            (x0, y0, left, y1),
+            (right, y0, x1, y1),
+        ] {
+            fill_rect(&mut rgba, pw, x0, y0, x1, y1, DELETED_RGB);
+        }
     }
     Raster {
         width_px: pw,
@@ -584,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn rasterize_marked_recolors_marked_tile() {
+    fn rasterize_marked_outlines_marked_tile() {
         let t = tiny_tree();
         let tiles = layout(&t, 0, 120.0, 80.0, &LayoutOptions::default());
         let leaf = tiles
@@ -599,11 +621,15 @@ mod tests {
         let at = (y * normal.width_px as usize + x) * 4;
         let normal_px = &normal.rgba[at..at + 4];
         let marked_px = &marked.rgba[at..at + 4];
-        assert_ne!(normal_px, marked_px, "marked tile is repainted red");
-        assert!(
-            marked_px[0] > 120 && marked_px[1] < 90,
-            "expected red fill, got {marked_px:?}"
-        );
+        assert!(marked_px[0] <= normal_px[0] / 2, "darkened: {marked_px:?}");
+        let edge = (y * normal.width_px as usize + leaf.rect.x.round() as usize + 1) * 4;
+        assert_eq!(marked.rgba[edge..edge + 4], DELETED_RGB);
+        for ext in [
+            "", "txt", "exe", "dll", "zip", "rs", "py", "mp4", "json", "log",
+        ] {
+            let [r, g, b] = file_rgb(ext);
+            assert!(r < 150 || g > 70 || b > 70, "{ext} looks deleted");
+        }
         assert_eq!(normal.rgba.len(), marked.rgba.len());
     }
     #[test]

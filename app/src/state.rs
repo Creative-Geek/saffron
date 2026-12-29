@@ -386,7 +386,7 @@ pub struct State {
     pub properties_node: Option<u32>,
     pub confirm_delete: Option<DeleteConfirm>,
     /// Nodes whose files/folders were deleted since the last scan. They stay in the tree
-    /// crossed out and their treemap tiles are painted red until a refresh (Scan) replaces
+    /// crossed out and their treemap tiles are outlined in red until a refresh (Scan) replaces
     /// the tree without rescanning on delete.
     pub deleted: HashSet<u32>,
     pub toast: Option<(String, f64)>,
@@ -2708,7 +2708,7 @@ impl State {
         }
     }
 
-    /// Recolor the cached treemap raster with red tiles for marked-deleted entries without
+    /// Redraw the cached treemap raster with a red outline around marked-deleted entries without
     /// re-laying out or rescanning.
     pub fn refresh_map_marks(&mut self) {
         let Some(tree) = self.tree.clone() else {

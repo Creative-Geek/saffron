@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Free space stays current:** the drive bar now updates after scans and tasks, while a task runs, and when other programs change the drive. It used to keep the number from when you picked the drive.
+- **Deleting updates the folders above:** sizes, file counts and the order of the list change right away.
+- **Files deleted in other programs** are crossed out within a few seconds if they are in the list.
+- **Deleted items on the map** are darkened with a red outline, and no file type is red any more.
+- **Several compress tasks at once (Windows):** up to 5 on an SSD and 2 on a hard disk, both adjustable in **Settings → Compression**. Tasks share the processor, and small files compress faster.
+- **Clearer results:** a compress task always says what it saved, or that nothing was, also when files were skipped. Read-only, system and cloud-only files are now counted.
+
 ## v2.0.0
 
 **Saffron v2.0.0** compresses folders in place, runs long work in the background and has a much cleaner window.
