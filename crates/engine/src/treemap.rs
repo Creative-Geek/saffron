@@ -2,6 +2,8 @@
 //!
 //! Adapted from `treemap-cli` (MIT, see `THIRD_PARTY_NOTICES.md`).
 
+use std::collections::HashMap;
+
 use crate::tree::Tree;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,6 +144,19 @@ fn worst(row: &[f64], sum: f64, short: f64) -> f64 {
 /// Lay out the subtree at `root` into a `width` × `height` canvas.
 /// Tiles are returned in paint order (parents before children).
 pub fn layout(tree: &Tree, root: u32, width: f64, height: f64, opts: &LayoutOptions) -> Vec<Tile> {
+    layout_with(tree, root, width, height, opts, &HashMap::new())
+}
+
+/// Like [`layout`], with extra (size, allocated) bytes for some folders. Used to keep the place
+/// of entries that no longer count towards the folder totals.
+pub fn layout_with(
+    tree: &Tree,
+    root: u32,
+    width: f64,
+    height: f64,
+    opts: &LayoutOptions,
+    extra: &HashMap<u32, (u64, u64)>,
+) -> Vec<Tile> {
     let mut tiles = Vec::new();
     if width <= 0.0 || height <= 0.0 {
         return tiles;
@@ -152,18 +167,22 @@ pub fn layout(tree: &Tree, root: u32, width: f64, height: f64, opts: &LayoutOpti
         w: width,
         h: height,
     };
-    subdivide(tree, root, root, 0, rect, opts, &mut tiles);
+    let weight = |node: u32| {
+        let n = tree.node(node);
+        let more = extra.get(&node).copied().unwrap_or_default();
+        (if opts.allocated {
+            n.allocated + more.1
+        } else {
+            n.size + more.0
+        }) as f64
+    };
+    subdivide(tree, &weight, root, 0, rect, opts, &mut tiles);
     tiles
-}
-
-fn weight(tree: &Tree, node: u32, allocated: bool) -> f64 {
-    let n = tree.node(node);
-    (if allocated { n.allocated } else { n.size }) as f64
 }
 
 fn subdivide(
     tree: &Tree,
-    root: u32,
+    weight: &impl Fn(u32) -> f64,
     node: u32,
     depth: u32,
     rect: Rect,
@@ -173,23 +192,17 @@ fn subdivide(
     if out.len() >= opts.cap || rect.w < 2.0 || rect.h < 2.0 {
         return;
     }
-    let mut kids: Vec<u32> = tree
-        .children(node)
-        .filter(|&c| weight(tree, c, opts.allocated) > 0.0)
-        .collect();
+    let mut kids: Vec<u32> = tree.children(node).filter(|&c| weight(c) > 0.0).collect();
     if kids.is_empty() {
         return;
     }
     kids.sort_unstable_by(|&a, &b| {
-        weight(tree, b, opts.allocated)
-            .total_cmp(&weight(tree, a, opts.allocated))
+        weight(b)
+            .total_cmp(&weight(a))
             .then_with(|| tree.node(a).name.cmp(&tree.node(b).name))
             .then_with(|| a.cmp(&b))
     });
-    let weights: Vec<f64> = kids
-        .iter()
-        .map(|&c| weight(tree, c, opts.allocated))
-        .collect();
+    let weights: Vec<f64> = kids.iter().map(|&c| weight(c)).collect();
     let rects = squarify(&weights, rect);
     for (kid, r) in kids.into_iter().zip(rects) {
         if out.len() >= opts.cap {
@@ -223,7 +236,7 @@ fn subdivide(
                 h: (r.h - header - 2.0 * p).max(1.0),
             };
             if inner.w >= opts.min_size && inner.h >= opts.min_size {
-                subdivide(tree, root, kid, depth + 1, inner, opts, out);
+                subdivide(tree, weight, kid, depth + 1, inner, opts, out);
             }
         }
     }

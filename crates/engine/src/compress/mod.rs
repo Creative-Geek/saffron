@@ -305,7 +305,10 @@ pub fn run(
         }
         report
     };
-    let workers = platform::worker_count(&plan.roots, operation).min(plan.files.len());
+    let workers = platform::worker_count(&plan.roots, operation);
+    #[cfg(test)]
+    let workers = tests::forced_workers().unwrap_or(workers);
+    let workers = workers.min(plan.files.len());
     std::thread::scope(|scope| {
         let extra: Vec<_> = (1..workers)
             .map(|_| {

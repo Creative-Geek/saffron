@@ -1,0 +1,27 @@
+name: wip-bench
+on:
+  push:
+    branches: [work/live-sizes]
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: Windows-cargo-target-
+      - shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update; rustup default 1.99.1
+          mkdir -p /d/b/small /d/b/large
+          cp -r "$(rustc --print sysroot)/bin" "$(rustc --print sysroot)/lib" /d/b/large/
+          (cd ~/.cargo/registry/src/*/ && ls | head -120 | xargs -I{} cp -r {} /d/b/small/)
+          du -sm /d/b/*; find /d/b/small -type f | wc -l; nproc
+          cp -r /d/b /c/b
+          SAFFRON_BENCH='D:\b\small;D:\b\large;C:\b\small' cargo test --release -p saffron-engine worker_bench -- --ignored --nocapture

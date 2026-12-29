@@ -1230,7 +1230,8 @@ fn file_row(s: &State, i: usize) -> El {
         ext
     };
     let root_size = tree.node(tree.root).size;
-    let share = if root_size > 0 {
+    // Deleted entries no longer are a part of the total.
+    let share = if root_size > 0 && !deleted {
         node.size as f64 * 100.0 / root_size as f64
     } else {
         0.0
@@ -1638,7 +1639,9 @@ fn tree_row(s: &State, r: Row) -> El {
     }
     name_cell = name_cell.child(label_el);
 
-    let share = if r.kind == RowKind::FilesGroup {
+    let share = if deleted {
+        0.0
+    } else if r.kind == RowKind::FilesGroup {
         // Loose files are a share of the containing folder, not of its parent folder.
         if node.size > 0 {
             loose.size as f64 * 100.0 / node.size as f64

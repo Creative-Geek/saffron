@@ -268,7 +268,7 @@ fn tasks_panel(s: &State) -> Option<El> {
         );
     if ended {
         head = head.child(
-            seg_button("tasks-clear", "Clear", false)
+            seg_button("tasks-clear", "Clear finished", false)
                 .on_press(|s: &mut State| s.jobs.clear_ended()),
         );
     }

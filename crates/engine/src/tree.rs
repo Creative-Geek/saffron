@@ -37,7 +37,15 @@ pub struct Node {
     pub path_override: Option<Box<str>>,
 }
 
+/// Attribute bit no file system uses: deleted since the scan. See [`Tree::remove`].
+pub(crate) const REMOVED: u32 = 1 << 31;
+
 impl Node {
+    /// Deleted since the scan. Entries inside a removed folder are not marked themselves.
+    pub fn is_removed(&self) -> bool {
+        self.attributes & REMOVED != 0
+    }
+
     pub fn new(name: impl Into<Box<str>>, is_dir: bool) -> Self {
         Node {
             name: name.into(),
@@ -304,7 +312,7 @@ impl Tree {
                 continue;
             };
             let old = std::mem::replace(&mut node.allocated, allocated);
-            if node.parent != NONE {
+            if node.parent != NONE && !node.is_removed() {
                 *folders.entry(node.parent).or_default() += allocated as i64 - old as i64;
             }
         }
@@ -312,9 +320,52 @@ impl Tree {
             while folder != NONE {
                 let node = &mut self.nodes[folder as usize];
                 node.allocated = node.allocated.saturating_add_signed(change);
+                if node.is_removed() {
+                    break;
+                }
                 folder = node.parent;
             }
         }
+    }
+
+    /// Take deleted entries out of the totals of the folders above them. They stay in the tree,
+    /// marked, with the sizes they had. Returns what each folder above lost, as (size,
+    /// allocated). Entries that are gone already are skipped.
+    pub fn remove(&mut self, entries: &[u32]) -> HashMap<u32, (u64, u64)> {
+        let mut lost: HashMap<u32, (u64, u64)> = HashMap::new();
+        for &entry in entries {
+            if entry == self.root || entry as usize >= self.nodes.len() || self.is_gone(entry) {
+                continue;
+            }
+            let node = &mut self.nodes[entry as usize];
+            node.attributes |= REMOVED;
+            let (size, allocated, files) = (node.size, node.allocated, node.files);
+            let dirs = node.dirs + u64::from(node.is_dir);
+            let mut folder = node.parent;
+            while folder != NONE {
+                let node = &mut self.nodes[folder as usize];
+                node.size = node.size.saturating_sub(size);
+                node.allocated = node.allocated.saturating_sub(allocated);
+                node.files = node.files.saturating_sub(files);
+                node.dirs = node.dirs.saturating_sub(dirs);
+                let total = lost.entry(folder).or_default();
+                total.0 += size;
+                total.1 += allocated;
+                folder = node.parent;
+            }
+        }
+        lost
+    }
+
+    /// Whether `idx` or a folder around it was removed.
+    fn is_gone(&self, mut idx: u32) -> bool {
+        while let Some(node) = self.nodes.get(idx as usize) {
+            if node.is_removed() {
+                return true;
+            }
+            idx = node.parent;
+        }
+        false
     }
 
     /// Restrict the tree to the subtree at `idx`, re-rooting it. The new root keeps its full
@@ -551,5 +602,37 @@ mod tests {
         assert_eq!(unix_to_filetime(0, 0), FILETIME_UNIX_EPOCH);
         let n = Node::new("x", false);
         assert_eq!(n.modified_unix(), None);
+    }
+
+    #[test]
+    fn removed_entries_leave_the_totals_once() {
+        let mut t = Tree::with_root("/r");
+        let a = t.push(0, Node::new("a", true));
+        let b = t.push(a, Node::new("b", true));
+        let mut file = |parent, name: &str, size| {
+            let mut n = Node::new(name, false);
+            (n.size, n.allocated) = (size, size * 2);
+            t.push(parent, n)
+        };
+        let one = file(b, "one.txt", 10);
+        let two = file(b, "two.txt", 5);
+        file(0, "top.txt", 1);
+        t.compute_totals();
+        assert_eq!(
+            (t.node(0).size, t.node(0).files, t.node(0).dirs),
+            (16, 3, 2)
+        );
+
+        let lost = t.remove(&[one, one, 999, 0]);
+        assert_eq!(lost[&a], (10, 20));
+        assert_eq!((t.node(b).size, t.node(b).files), (5, 1));
+        assert_eq!((t.node(0).size, t.node(0).allocated), (6, 12));
+        assert_eq!(t.node(one).size, 10);
+        assert_eq!(t.extensions(0)[0].size, 6);
+        // A folder that lost something already, and what is still in it afterwards.
+        assert_eq!(t.remove(&[a, two])[&0], (5, 10));
+        assert_eq!((t.node(0).size, t.node(0).files, t.node(0).dirs), (1, 1, 0));
+        t.set_allocated(&[(two, 0), (one, 0)]);
+        assert_eq!(t.node(0).allocated, 2);
     }
 }

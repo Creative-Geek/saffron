@@ -172,9 +172,11 @@ impl Tree {
     /// Per-extension totals for the subtree at `idx`, largest logical size first.
     pub fn extensions(&self, idx: u32) -> Vec<ExtensionStat> {
         let mut map: HashMap<String, ExtensionStat> = HashMap::new();
-        for i in self.preorder(idx) {
+        let mut stack = vec![idx];
+        while let Some(i) = stack.pop() {
             let node = self.node(i);
             if node.is_dir {
+                stack.extend(self.children(i).filter(|&c| !self.node(c).is_removed()));
                 continue;
             }
             let ext = node.extension().unwrap_or_default();

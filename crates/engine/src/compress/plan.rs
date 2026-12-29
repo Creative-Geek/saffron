@@ -254,6 +254,9 @@ pub fn plan(tree: &Tree, nodes: &[u32], opts: &PlanOptions, cancel: &CancelToken
             });
             for child in tree.children(id) {
                 let n = tree.node(child);
+                if n.is_removed() {
+                    continue;
+                }
                 if !n.is_dir {
                     let path = if opts.excludes.paths.is_empty() {
                         PathBuf::new()

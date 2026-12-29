@@ -144,7 +144,9 @@ fn export_node(tree: &Tree, id: u32, depth: usize, out: &mut String) {
     ];
     push_row(out, &fields);
     for child in tree.children(id) {
-        export_node(tree, child, depth + 1, out);
+        if !tree.node(child).is_removed() {
+            export_node(tree, child, depth + 1, out);
+        }
     }
 }
 
@@ -293,7 +295,7 @@ pub fn parse_csv(text: &str) -> Result<Tree, String> {
         node.size = parse_u64(rec, i_size, "Size")?;
         node.allocated = parse_u64(rec, i_alloc, "Allocated")?;
         node.modified = parse_modified(get(rec, i_mod)?)?;
-        node.attributes = parse_u32(rec, i_attr, "Attributes")?;
+        node.attributes = parse_u32(rec, i_attr, "Attributes")? & !crate::tree::REMOVED;
         node.files = parse_u64(rec, i_files, "Files")?;
         node.dirs = parse_u64(rec, i_folders, "Folders")?;
         node.path_override = Some(path.into());

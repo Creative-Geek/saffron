@@ -1,12 +1,15 @@
 //! Tasks (delete, compress), settings and closing the window.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rune::{CloseResponse, TextEdit, Tx};
 use saffron_engine::compress::{self, Excludes};
 use saffron_engine::{CancelToken, Tree};
 
 use super::{DeleteItem, Install, ScanSource, State};
+use crate::drives::{self, DiskInfo};
 use crate::jobs::{End, Job, Kind, Outcome, Poll, Status, Task, Work, prepare_compress};
 use crate::settings::Settings;
 
@@ -23,6 +26,35 @@ pub struct Flight {
     pub kind: Kind,
     pub from: (f32, f32),
     pub start: Option<f64>,
+}
+
+/// Seconds between looks at the drive, and while tasks change it.
+const WATCH_SECS: f64 = 5.0;
+const WATCH_BUSY_SECS: f64 = 1.5;
+/// Listed entries looked up at a time.
+const WATCH_ROWS: usize = 1000;
+
+/// Keeps what is on screen in line with the drive, whoever changes it.
+#[derive(Default)]
+pub struct Watch {
+    task: Option<Task<Seen>>,
+    due: f64,
+    /// Where in the list the next look starts.
+    from: usize,
+    /// Entries of this scan found on the drive before. Only these can disappear: a whole-drive
+    /// scan also lists names that Windows never shows.
+    present: HashSet<u32>,
+}
+
+/// What one look at the drive found.
+struct Seen {
+    generation: u64,
+    /// The drive bar's path, and its space.
+    path: String,
+    disk: Option<DiskInfo>,
+    present: Vec<u32>,
+    missing: Vec<u32>,
+    secs: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +167,7 @@ impl State {
     pub(super) fn poll_jobs(&mut self) -> bool {
         let (ended, mut changed) = self.jobs.poll(self.now, &self.waker, self.headless_sync);
         for (index, outcome) in ended {
+            self.watch_soon();
             self.jobs.finish(index, &outcome);
             self.apply_outcome(index, outcome);
         }
@@ -149,14 +182,152 @@ impl State {
                 _ => {}
             }
         }
-        changed | self.apply_new_sizes()
+        changed | self.apply_changes()
     }
 
     fn mark_deleted(&mut self, nodes: Vec<u32>) {
         if !nodes.is_empty() {
+            self.to_remove.extend(&nodes);
             self.deleted.extend(nodes);
             self.refresh_map_marks();
         }
+    }
+
+    /// The scan these belong to is gone.
+    pub(super) fn forget_removed(&mut self) {
+        self.to_remove.clear();
+        self.lost = Arc::default();
+        self.watch.present.clear();
+        self.watch.from = 0;
+    }
+
+    /// Look at the drive as soon as possible.
+    pub(super) fn watch_soon(&mut self) {
+        self.watch.due = 0.0;
+    }
+
+    /// There is a drive to look at, not just an imported scan.
+    fn has_watch(&self) -> bool {
+        self.drive_info.is_some() || (self.tree.is_some() && !self.tree_imported)
+    }
+
+    /// When the next look at the drive is due, for waking the window.
+    pub fn next_watch(&self) -> Option<f64> {
+        (self.watch.task.is_none() && self.has_watch())
+            .then(|| (self.watch.due - self.now).max(0.05))
+    }
+
+    /// Refresh the free space, and cross out listed entries that were deleted elsewhere.
+    pub(super) fn poll_watch(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(task) = &self.watch.task {
+            match task.poll() {
+                Poll::Pending => return false,
+                Poll::Ready(seen) => changed = self.apply_seen(seen),
+                Poll::Lost => self.watch.due = self.now + WATCH_SECS,
+            }
+            self.watch.task = None;
+        }
+        if !self.has_watch() || self.now < self.watch.due {
+            return changed;
+        }
+        let path = self.target_input.text.trim().trim_matches('"').to_string();
+        let tree = self
+            .tree
+            .clone()
+            .filter(|_| !self.tree_imported && !self.scanning);
+        let mut nodes = Vec::new();
+        if let Some(tree) = &tree {
+            let count = if self.view_mode == super::ViewMode::Files {
+                self.file_rows.len()
+            } else {
+                self.rows.len()
+            };
+            let from = if self.watch.from < count {
+                self.watch.from
+            } else {
+                0
+            };
+            let to = (from + WATCH_ROWS).min(count);
+            self.watch.from = to;
+            for i in from..to {
+                let id = if self.view_mode == super::ViewMode::Files {
+                    self.file_rows[i]
+                } else if self.rows[i].kind == super::RowKind::FilesGroup {
+                    continue;
+                } else {
+                    self.rows[i].node
+                };
+                if id != tree.root && !self.is_deleted(id) {
+                    nodes.push((id, tree.path(id)));
+                }
+            }
+        }
+        let root = tree.map(|t| t.path(t.root));
+        let generation = self.generation;
+        let work = move || {
+            let start = Instant::now();
+            let (mut present, mut missing) = (Vec::new(), Vec::new());
+            for (id, path) in nodes {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => present.push(id),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(id),
+                    Err(_) => {}
+                }
+            }
+            // An unplugged drive did not lose its files.
+            if !root.is_some_and(|r| std::fs::read_dir(r).is_ok()) {
+                missing.clear();
+            }
+            Seen {
+                generation,
+                disk: drives::disk_info(&path),
+                path,
+                present,
+                missing,
+                secs: start.elapsed().as_secs_f64(),
+            }
+        };
+        self.watch.due = f64::INFINITY;
+        if self.headless_sync {
+            changed |= self.apply_seen(work());
+        } else {
+            self.watch.task = Some(Task::spawn(self.waker.clone(), work));
+        }
+        changed
+    }
+
+    fn apply_seen(&mut self, seen: Seen) -> bool {
+        let pause = if self.jobs.is_busy() {
+            WATCH_BUSY_SECS
+        } else {
+            WATCH_SECS
+        };
+        // Slow drives are left in peace for longer. `watch_soon` during the look wins.
+        if self.watch.due > 0.0 {
+            self.watch.due = self.now + pause.max(seen.secs * 20.0);
+        }
+        let mut changed = false;
+        let shown = self.target_input.text.trim().trim_matches('"') == seen.path;
+        if shown && self.drive_info.is_some() && seen.disk.is_some() && self.drive_info != seen.disk
+        {
+            self.drive_info = seen.disk;
+            changed = true;
+        }
+        if seen.generation == self.generation && !self.scanning {
+            let known = &self.watch.present;
+            let gone: Vec<u32> = seen
+                .missing
+                .into_iter()
+                .filter(|id| known.contains(id) && !self.is_deleted(*id))
+                .collect();
+            self.watch.present.extend(seen.present);
+            if !gone.is_empty() {
+                self.mark_deleted(gone);
+                changed |= self.apply_changes() | true;
+            }
+        }
+        changed
     }
 
     fn apply_outcome(&mut self, index: usize, outcome: Outcome) {
@@ -229,22 +400,32 @@ impl State {
 
     /// Put the on-disk sizes measured by a compress task into the scan. That needs the tree to
     /// itself, so it waits while a search or another worker is reading it.
-    fn apply_new_sizes(&mut self) -> bool {
+    /// Deleted entries leave the folder totals in the same way.
+    fn apply_changes(&mut self) -> bool {
         let generation = self.generation;
         self.new_sizes.retain(|(g, _)| *g == generation);
+        if self.new_sizes.is_empty() && self.to_remove.is_empty() {
+            return false;
+        }
         let Some(tree) = self.tree.as_mut().and_then(Arc::get_mut) else {
             return false;
         };
-        if self.new_sizes.is_empty() {
-            return false;
-        }
+        let sizes_changed = !self.new_sizes.is_empty();
         for (_, updates) in self.new_sizes.drain(..) {
             tree.set_allocated(&updates);
+        }
+        if !self.to_remove.is_empty() {
+            let lost = Arc::make_mut(&mut self.lost);
+            for (folder, (size, allocated)) in tree.remove(&std::mem::take(&mut self.to_remove)) {
+                let total = lost.entry(folder).or_default();
+                total.0 += size;
+                total.1 += allocated;
+            }
         }
         self.ext_cache.clear();
         self.schedule_extensions(self.cur_folder);
         self.rebuild_rows();
-        if self.file_ready && self.file_sort == super::FileSort::Allocated {
+        if sizes_changed && self.file_ready && self.file_sort == super::FileSort::Allocated {
             self.refresh_files();
         }
         self.map_dirty = true;
@@ -494,7 +675,7 @@ impl State {
 
     /// Something waits for `tick` without a worker that would wake the window.
     pub fn needs_poll(&self) -> bool {
-        !self.new_sizes.is_empty()
+        !self.new_sizes.is_empty() || !self.to_remove.is_empty()
     }
 
     /// A dialog that takes over the keyboard is open.

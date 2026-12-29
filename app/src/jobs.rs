@@ -622,10 +622,16 @@ fn files(n: u64) -> String {
 
 fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
     match outcome {
-        Outcome::Crashed => (
-            End::Failed,
-            "Something went wrong inside Saffron. Press Scan to see what was done.".into(),
-        ),
+        Outcome::Crashed => {
+            let saved = match job.kind {
+                Kind::Compress if job.shown.saved > 0 => {
+                    format!("Saved {} this run", fmt_bytes(job.shown.saved as u64))
+                }
+                _ => String::new(),
+            };
+            let problem = "Something went wrong inside Saffron. Press Scan to see what was done.";
+            (End::Failed, join([saved, problem.into()]))
+        }
         Outcome::Refused(reason) => (End::Failed, reason.clone()),
         Outcome::Delete {
             removed,
@@ -670,12 +676,17 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
             let space = r.saved.unsigned_abs();
             let compressing = job.kind == Kind::Compress;
             if r.changed == 0 {
-                let trouble = r.fatal.is_some() || r.in_use + r.shared + r.denied + r.failed > 0;
+                let skipped = r.in_use + r.shared + r.denied + r.failed + r.special;
+                let trouble = r.fatal.is_some() || skipped > 0;
                 let already = facts.already + r.already > 0;
                 parts.push(match compressing {
                     _ if r.stopped => "Nothing was changed".into(),
-                    // Said below.
-                    _ if trouble => String::new(),
+                    // What was in the way is said below.
+                    true if trouble && already => {
+                        "Nothing more saved, the rest was compressed already".into()
+                    }
+                    true if trouble => "Nothing saved this run".into(),
+                    false if trouble => String::new(),
                     false => "Nothing here is compressed".into(),
                     true if already && r.incompressible == 0 => "Already compressed".into(),
                     true if already => "Nothing more to save".into(),
@@ -691,6 +702,10 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                     (true, true) => format!("Saved {} this run", fmt_bytes(space)),
                     (false, false) => format!("Now uses {} more", fmt_bytes(space)),
                     // Something else on the drive changed more than this did.
+                    (true, false) if r.measured_from_free_space => format!(
+                        "{} compressed, saving unknown (other programs used the drive)",
+                        files(r.changed)
+                    ),
                     _ if r.measured_from_free_space => files(r.changed),
                     (true, false) => format!("Uses {} more", fmt_bytes(space)),
                     (false, true) => format!("Uses {} less", fmt_bytes(space)),
@@ -707,7 +722,13 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                     }
                 }
             } else {
-                parts.push(files(r.changed));
+                parts.push(if compressing && !r.measured_from_free_space {
+                    "Nothing saved this run".into()
+                } else if compressing {
+                    format!("{} compressed, saving unknown", files(r.changed))
+                } else {
+                    files(r.changed)
+                });
             }
             if compressing && facts.games > 0 {
                 parts.push(match facts.games {
@@ -719,6 +740,7 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                 (r.in_use, "in use"),
                 (r.shared, "shared with a snapshot or copy"),
                 (r.denied, "no permission"),
+                (r.special, "read-only, system or cloud-only"),
                 (r.failed, "failed"),
             ] {
                 if n > 0 {
@@ -745,4 +767,48 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
 fn join(parts: impl IntoIterator<Item = String>) -> String {
     let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     parts.join("  ·  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_results_always_say_what_was_saved() {
+        let job = Job::new(
+            Kind::Compress,
+            Vec::new(),
+            0,
+            Work::Delete { permanent: false },
+        );
+        let text = |set: &dyn Fn(&mut compress::Report, &mut Facts)| {
+            let (mut r, mut f) = (compress::Report::default(), Facts::default());
+            (f.size, f.on_disk, f.planned) = (10 << 30, 10 << 30, 5);
+            set(&mut r, &mut f);
+            summarize(&job, &Outcome::Compress(r, f)).1
+        };
+        // One file skipped, for any reason, does not hide the number.
+        for set in [
+            (|r| r.in_use = 1) as fn(&mut compress::Report),
+            |r| r.denied = 1,
+            |r| r.special = 1,
+            |r| r.failed = 1,
+            |r| r.fatal = Some("The drive is full".into()),
+            |r| r.stopped = true,
+        ] {
+            let t = text(&|r, _| {
+                (r.changed, r.saved) = (4, 1 << 30);
+                set(r);
+            });
+            assert!(t.starts_with("Saved 1.00 GB this run"), "{t}");
+        }
+        let t = text(&|r, _| r.in_use = 1);
+        assert!(t.starts_with("Nothing saved this run  ·  1 in use"), "{t}");
+        let t = text(&|r, f| (r.in_use, f.already) = (1, 9));
+        assert!(t.starts_with("Nothing more saved"), "{t}");
+        assert_eq!(text(&|_, f| f.already = 9), "Already compressed");
+        assert_eq!(text(&|r, _| r.changed = 2), "Nothing saved this run");
+        let t = text(&|r, _| (r.changed, r.measured_from_free_space) = (2, true));
+        assert!(t.contains("2 files compressed, saving unknown"), "{t}");
+    }
 }
