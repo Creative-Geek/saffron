@@ -120,7 +120,8 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
     assert!(rt.state.base.is_some());
     assert!(rt.state.map_layout_matches());
     assert_eq!(rt.state.depth, DepthMode::All);
-    assert_eq!(rt.state.basis, Basis::Logical);
+    assert_eq!(rt.state.basis, Basis::Allocated);
+    assert_eq!(rt.state.sort_key, saffron_engine::SortKey::Size);
 
     for k in [
         "header",
@@ -1009,6 +1010,8 @@ fn context_menu_properties_and_side_panel_work() {
     for k in [
         "ctx-open",
         "ctx-reveal",
+        "ctx-cut",
+        "ctx-copy",
         "ctx-copy-path",
         "ctx-copy-name",
         "ctx-properties",
@@ -1427,6 +1430,315 @@ fn delete_key_confirmations_cite_full_path_and_delete_after_confirm() {
     assert!(!has_key(&rt, &format!("row-f-{top_file}")));
 }
 
+fn opened() -> Vec<(String, bool)> {
+    crate::actions::OPENED.with_borrow(Clone::clone)
+}
+
+fn double_click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+    pump(rt, 2);
+}
+
+#[test]
+fn map_defaults_to_allocated_while_the_tree_keeps_logical_order() {
+    // `sparse` is the biggest logically but the smallest on disk.
+    let mut t = Tree::with_root("/synthetic");
+    for (name, size, allocated) in [("sparse", 1_000_000, 98_304), ("dense", 500_000, 503_808)] {
+        let d = t.push(0, Node::new(name, true));
+        let mut f = Node::new(format!("{name}.dat"), false);
+        f.size = size;
+        f.allocated = allocated;
+        t.push(d, f);
+    }
+    t.compute_totals();
+    let sparse = t.find("sparse").unwrap();
+    let dense = t.find("dense").unwrap();
+    let mut rt = runtime(State::from_tree(PathBuf::from("/synthetic"), t, true));
+    settle_map(&mut rt);
+    let dirs: Vec<u32> = rt
+        .state
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Dir && r.depth == 1)
+        .map(|r| r.node)
+        .collect();
+    assert_eq!(dirs, vec![sparse, dense]);
+
+    let area = |s: &State, node: u32| {
+        let r = s.tiles[s.tile_for_node(node).expect("tile")].rect;
+        r.w * r.h
+    };
+    let label = |s: &State, name: &str| {
+        s.labels
+            .iter()
+            .find(|l| l.text.starts_with(name))
+            .map(|l| l.text.clone())
+            .expect("folder label")
+    };
+    assert!(area(&rt.state, dense) > area(&rt.state, sparse));
+    assert_eq!(
+        label(&rt.state, "dense"),
+        format!("dense ({})", fmt_bytes(503_808))
+    );
+    assert_eq!(
+        label(&rt.state, "sparse"),
+        format!("sparse ({})", fmt_bytes(98_304))
+    );
+    rt.click("basis-logical");
+    settle_map(&mut rt);
+    assert!(area(&rt.state, sparse) > area(&rt.state, dense));
+    assert_eq!(
+        label(&rt.state, "sparse"),
+        format!("sparse ({})", fmt_bytes(1_000_000))
+    );
+}
+
+#[test]
+fn double_click_and_enter_open_folders_and_files() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    let top = tree.find("top.txt").unwrap();
+    crate::actions::OPENED.with_borrow_mut(Vec::clear);
+
+    double_click(&mut rt, &format!("row-d-{alpha}"));
+    assert_eq!(opened(), vec![(tree.path(alpha), true)]);
+    assert!(
+        !rt.state.expanded.contains(&alpha),
+        "opening does not expand"
+    );
+    key(&mut rt, Key::Enter);
+    assert_eq!(opened().len(), 2);
+
+    // The expander still only expands, however fast it is clicked.
+    pump(&mut rt, 60);
+    crate::actions::OPENED.with_borrow_mut(Vec::clear);
+    double_click(&mut rt, &format!("exp-{alpha}"));
+    assert!(opened().is_empty());
+
+    rt.click(&format!("files-exp-{}", tree.root));
+    pump(&mut rt, 60);
+    double_click(&mut rt, &format!("row-f-{top}"));
+    assert_eq!(opened(), vec![(tree.path(top), false)]);
+    key(&mut rt, Key::Enter);
+    assert_eq!(opened().len(), 2);
+}
+
+#[test]
+fn context_cut_and_copy_put_files_on_the_clipboard() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+    let alpha = tree.find("Alpha").unwrap();
+    let beta = tree.find("Beta").unwrap();
+    let marker = |board: &rune::clipboard::MemoryClipboard| {
+        let content = board.content().expect("clipboard written");
+        let (_, bytes) = content
+            .custom_types()
+            .into_iter()
+            .find(|(mime, _)| *mime == "x-special/gnome-copied-files")
+            .expect("file manager marker");
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+
+    rt.update(|s, _| s.open_context_menu(alpha, 200.0, 200.0));
+    pump(&mut rt, 2);
+    rt.click("ctx-copy");
+    pump(&mut rt, 2);
+    assert!(rt.state.context_menu.is_none());
+    let copied = marker(&board);
+    assert!(copied.starts_with("copy\nfile://"), "{copied}");
+    assert!(copied.ends_with("/Alpha"), "{copied}");
+    assert_eq!(board.text().unwrap().as_str(), tree.path(alpha));
+
+    // Cut from a multi-selected row takes the whole selection and deletes nothing.
+    rt.update(|s, _| {
+        s.multi = Some([alpha, beta].into_iter().collect());
+        s.open_context_menu(beta, 200.0, 200.0);
+    });
+    pump(&mut rt, 2);
+    rt.click("ctx-cut");
+    pump(&mut rt, 2);
+    let kind = |mime: &str| {
+        let content = board.content().unwrap();
+        let found = content.custom_types().find(|(m, _)| *m == mime);
+        String::from_utf8(found.expect("format").1.to_vec()).unwrap()
+    };
+    assert_eq!(kind("application/x-kde-cutselection"), "1");
+    assert_eq!(kind("x-special/mate-copied-files"), marker(&board));
+    let cut = marker(&board);
+    assert_eq!(cut.lines().count(), 3, "{cut}");
+    assert!(cut.starts_with("cut\n"));
+    assert!(Path::new(&tree.path(alpha)).exists());
+
+    // Cut never takes the scanned folder itself.
+    rt.update(|s, tx| {
+        s.multi = None;
+        s.context_clipboard(tree.root, true, tx);
+    });
+    pump(&mut rt, 2);
+    assert_eq!(marker(&board), cut, "clipboard unchanged");
+}
+
+#[test]
+fn files_group_menu_cannot_act_on_the_whole_folder() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let root = rt.state.tree.as_ref().unwrap().root;
+    let (x, y) = rt.find(&format!("row-g-{root}")).expect("group row");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "context-menu"));
+    for k in ["ctx-cut", "ctx-copy", "ctx-delete"] {
+        assert!(!has_key(&rt, k), "{k} would act on the folder");
+    }
+}
+
+#[test]
+fn hidden_held_or_modified_enter_never_deletes() {
+    let dir = make_sample_dir();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    let mut rt = runtime(state_from_dir(&target));
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+    let top = tree.find("top.txt").unwrap();
+    let ask = |rt: &mut Runtime<State>| {
+        rt.update(|s, _| {
+            s.request_delete_node(top, true);
+        });
+        pump(rt, 2);
+    };
+
+    ask(&mut rt);
+    rt.repeat_key(KeyEvent::from(Key::Enter));
+    for mods in [Mods::SHIFT, Mods::CMD] {
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods,
+        });
+    }
+    pump(&mut rt, 2);
+    assert!(rt.state.confirm_delete.is_some(), "still waiting");
+
+    // Another dialog or the scan overlay would cover the confirmation.
+    rt.update(|s, _| s.open_update_dialog());
+    assert!(rt.state.confirm_delete.is_none());
+    ask(&mut rt);
+    assert!(rt.state.confirm_delete.is_none());
+    key(&mut rt, Key::Enter);
+    rt.update(|s, _| s.close_update_dialog());
+    ask(&mut rt);
+    rt.update(|s, _| s.start_scan());
+    assert!(rt.state.confirm_delete.is_none());
+    ask(&mut rt);
+    assert!(rt.state.confirm_delete.is_none());
+    assert!(target.join("top.txt").exists());
+}
+
+#[test]
+fn imported_scans_reveal_instead_of_opening() {
+    let dir = make_sample_dir();
+    let csv = temp_file_path("saffron-imported");
+    state_from_dir(dir.path()).export_csv_to(csv.clone());
+    let mut state = State::new_idle(true);
+    state.choose_csv_path(csv.clone());
+    state.scan_from_start();
+    let tree = state.tree.clone().unwrap();
+    let top = tree
+        .find(
+            &fs::canonicalize(dir.path().join("top.txt"))
+                .unwrap()
+                .to_string_lossy(),
+        )
+        .or_else(|| tree.find("top.txt"))
+        .unwrap();
+    let assert_reveals = |state: &mut State| {
+        crate::actions::OPENED.with_borrow_mut(Vec::clear);
+        crate::actions::REVEALED.with_borrow_mut(Vec::clear);
+        state.open_node(top);
+        assert!(opened().is_empty());
+        assert_eq!(
+            crate::actions::REVEALED.with_borrow(Clone::clone),
+            vec![tree.path(top)]
+        );
+    };
+    assert_reveals(&mut state);
+
+    // Starting a folder scan and cancelling it leaves the imported results on screen.
+    state.source = ScanSource::Directory(dir.path().to_path_buf());
+    state.apply_scan(saffron_engine::Scan {
+        tree: Tree::with_root("/"),
+        method: saffron_engine::MethodUsed::Walk,
+        elapsed: Duration::ZERO,
+        errors: 0,
+        unreadable: Vec::new(),
+        skipped_mounts: Vec::new(),
+        cancelled: true,
+        fallback_reason: None,
+        mft: None,
+    });
+    assert_reveals(&mut state);
+    let _ = fs::remove_dir_all(csv.parent().unwrap());
+}
+
+#[test]
+fn hdrop_payload_is_a_wide_double_nul_list() {
+    let bytes = crate::clipboard::hdrop_bytes(&[vec![b'a' as u16], vec![b'b' as u16]]);
+    assert_eq!(&bytes[..4], &20u32.to_le_bytes());
+    assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
+    assert_eq!(&bytes[20..], &[b'a', 0, 0, 0, b'b', 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn delete_dialog_keeps_long_paths_inside_and_enter_confirms() {
+    let dir = make_sample_dir();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    let name = format!("{}.bin", "x".repeat(200));
+    fs::write(target.join(&name), b"long").unwrap();
+    let mut rt = runtime(state_from_dir(&target));
+    settle_map(&mut rt);
+    let tree = rt.state.tree.clone().unwrap();
+    let long = tree.find(&name).unwrap();
+
+    rt.update(|s, _| {
+        s.request_delete_node(long, true);
+    });
+    pump(&mut rt, 3);
+    let (dialog, _) = rt.presented("delete-dialog").expect("dialog");
+    let (paths, _) = rt.presented("delete-paths").expect("paths");
+    assert!(
+        paths[0] >= dialog[0] && paths[0] + paths[2] <= dialog[0] + dialog[2],
+        "paths {paths:?} leave dialog {dialog:?}"
+    );
+    assert!(paths[3] > 30.0, "the path wraps: {paths:?}");
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+
+    // Arrows do not move the list behind the dialog.
+    let selected = rt.state.selected;
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, selected);
+
+    key(&mut rt, Key::Enter);
+    pump(&mut rt, 3);
+    assert!(rt.state.confirm_delete.is_none());
+    assert!(!target.join(&name).exists(), "Enter confirms the delete");
+}
+
 fn set_search_text(rt: &mut Runtime<State>, text: &str) {
     rt.update(|s, _tx| s.search.replace_text(text));
     rt.frame(DT);
@@ -1560,9 +1872,18 @@ fn file_view_lists_all_files_sorts_filters_selects_and_reveals_in_tree() {
     assert_eq!(rt.state.selected, deep);
     assert_eq!(rt.state.view_mode, ViewMode::Files);
 
-    // Enter / double-click reveals the file in the tree, expanding its ancestors and loose
-    // files group, and switches to Tree View.
+    // Enter opens the file with its default app and stays in File View.
+    crate::actions::OPENED.with_borrow_mut(Vec::clear);
     key(&mut rt, Key::Enter);
+    assert_eq!(opened(), vec![(tree.path(deep), false)]);
+    assert_eq!(rt.state.view_mode, ViewMode::Files);
+    // A double-click does the same.
+    crate::actions::OPENED.with_borrow_mut(Vec::clear);
+    pump(&mut rt, 60);
+    double_click(&mut rt, &format!("frow-{log}"));
+    assert_eq!(opened(), vec![(tree.path(log), false)]);
+    // The treemap/search reveal still expands ancestors and switches to Tree View.
+    rt.update(|s, tx| s.reveal_node(deep, tx));
     pump(&mut rt, 3);
     assert_eq!(rt.state.view_mode, ViewMode::Tree);
     assert_eq!(rt.state.selected, deep);

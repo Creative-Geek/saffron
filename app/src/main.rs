@@ -14,6 +14,8 @@
 #[allow(unsafe_code)]
 mod actions;
 #[allow(unsafe_code)]
+mod clipboard;
+#[allow(unsafe_code)]
 mod drives;
 mod icons;
 #[allow(unsafe_code)]
@@ -30,7 +32,7 @@ mod view;
 
 use std::path::PathBuf;
 
-use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
+use rune::{AppSpec, Key, KeyEvent, Mods, Tx, Waker};
 use saffron_engine::ProgressSnapshot;
 
 use state::{RowKind, State};
@@ -147,6 +149,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    // The delete confirmation is modal: Enter confirms it, and no other key reaches the list.
+    // A held or modified Enter does not count.
+    if s.confirm_delete.is_some() {
+        if matches!(ev.key, Key::Enter) && !tx.key_repeat() && ev.mods == Mods::NONE {
+            s.confirm_delete();
+        }
+        return true;
+    }
     if tx.text_focused() {
         if matches!(ev.key, Key::Escape) {
             s.close_search();
@@ -157,6 +167,17 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
+    }
+    // Enter must not open something behind a dialog or menu, or again and again when held.
+    if matches!(ev.key, Key::Enter)
+        && (tx.key_repeat()
+            || s.scanning
+            || s.update_dialog_open
+            || s.picker_open
+            || s.context_menu.is_some()
+            || s.properties_node.is_some())
+    {
+        return true;
     }
     match &ev.key {
         Key::Text(t) if t == "/" => {

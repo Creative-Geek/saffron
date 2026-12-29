@@ -152,6 +152,12 @@ pub static COPY: Icon = Icon {
     body: r##"<rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.15"/><path d="M10.6 5.2V3.7c0-.83-.67-1.5-1.5-1.5H3.7c-.83 0-1.5.67-1.5 1.5v5.4c0 .83.67 1.5 1.5 1.5h1.5" fill="none" stroke="currentColor" stroke-width="1.15"/>"##,
 };
 
+pub static CUT: Icon = Icon {
+    name: "cut",
+    view: 16.0,
+    body: r##"<circle cx="4.2" cy="11.8" r="2" fill="none" stroke="currentColor" stroke-width="1.15"/><circle cx="11.8" cy="11.8" r="2" fill="none" stroke="currentColor" stroke-width="1.15"/><path d="M5.5 10.3L11.6 2.2M10.5 10.3L4.4 2.2" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/>"##,
+};
+
 pub static OPEN_EXTERNAL: Icon = Icon {
     name: "open-external",
     view: 16.0,

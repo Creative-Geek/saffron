@@ -26,6 +26,16 @@ pub enum Basis {
     Allocated,
 }
 
+impl Basis {
+    /// The node's size in this basis.
+    pub fn of(self, node: &saffron_engine::Node) -> u64 {
+        match self {
+            Basis::Logical => node.size,
+            Basis::Allocated => node.allocated,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepthMode {
     One,
@@ -118,6 +128,8 @@ pub struct ContextMenu {
     pub node: u32,
     pub x: f32,
     pub y: f32,
+    /// Opened on a `[N Files]` row; `node` is then the containing folder.
+    pub group: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +290,8 @@ pub struct State {
     pub scan_method_pref: Method,
     /// Current scan input (directory, multiple folders, MFT file/image, or CSV file).
     pub source: ScanSource,
+    /// The results on screen came from a CSV or MFT file.
+    pub tree_imported: bool,
     /// Non-directory selection staged on the start screen until Scan is clicked.
     pub start_source: Option<ScanSource>,
     /// Background CSV export completion channel.
@@ -408,6 +422,7 @@ impl State {
             });
         State {
             source,
+            tree_imported: false,
             start_source: None,
             export_rx: None,
             target,
@@ -460,7 +475,7 @@ impl State {
             hover_demo: false,
             sel_tile: None,
             depth: DepthMode::All,
-            basis: Basis::Logical,
+            basis: Basis::Allocated,
             win_w: WIN_W,
             win_h: WIN_H,
             main_h: WIN_H - HEADER_H - SCAN_BAR_H - CRUMBS_H - FOOTER_H - 4.0,
@@ -547,6 +562,7 @@ impl State {
     /// Open the Check for Updates dialog; starts a background check if idle or after an error.
     pub fn open_update_dialog(&mut self) {
         self.update_dialog_open = true;
+        self.confirm_delete = None;
         self.picker_open = false;
         self.context_menu = None;
         if matches!(
@@ -984,6 +1000,8 @@ impl State {
             }
         });
         self.scanning = true;
+        self.confirm_delete = None;
+        self.context_menu = None;
         self.scan_error = None;
         self.progress_snapshot = progress.snapshot();
         self.progress = Some(progress);
@@ -1009,6 +1027,9 @@ impl State {
             }
             return;
         }
+        // Set only when results replace the tree: `source` changes as soon as a scan starts, and
+        // a cancelled one leaves the old tree on screen.
+        self.tree_imported = matches!(self.source, ScanSource::CsvFile(_) | ScanSource::MftFile(_));
         let pending = self.pending_path.take();
         let root = scan.tree.root;
         self.scan_method = scan.method.as_str().to_string();
@@ -2322,23 +2343,19 @@ impl State {
             if id == tree.root || tree.node(id).is_dir || self.selected_group {
                 return false;
             }
-            self.reveal_node(id, tx);
+            self.open_node(id);
             return true;
         }
         let Some(r) = self.cursor_row() else {
             return false;
         };
         match r.kind {
-            RowKind::Dir => {
+            RowKind::Dir | RowKind::File => {
                 self.select_entry(r.node, false);
-                self.set_open(r.node, false, true);
                 if let Some(key) = self.selected_row_key() {
                     tx.scroll_into_view(key);
                 }
-                true
-            }
-            RowKind::File => {
-                self.select_entry(r.node, false);
+                self.open_node(r.node);
                 true
             }
             RowKind::FilesGroup => {
@@ -2352,8 +2369,22 @@ impl State {
     // ── context menu, properties and clipboard ───────────────────────────────────────────
 
     pub fn open_context_menu(&mut self, node: u32, x: f32, y: f32) {
-        self.context_menu = Some(ContextMenu { node, x, y });
+        self.context_menu = Some(ContextMenu {
+            node,
+            x,
+            y,
+            group: false,
+        });
         self.picker_open = false;
+    }
+
+    /// The menu for a `[N Files]` row. `node` is the containing folder, so the menu leaves out
+    /// everything that would act on the folder's whole contents.
+    pub fn open_group_menu(&mut self, folder: u32, x: f32, y: f32) {
+        self.open_context_menu(folder, x, y);
+        if let Some(menu) = &mut self.context_menu {
+            menu.group = true;
+        }
     }
 
     pub fn close_context_menu(&mut self) {
@@ -2370,14 +2401,33 @@ impl State {
 
     pub fn context_open(&mut self, node: u32) {
         self.context_menu = None;
+        self.open_node(node);
+    }
+
+    /// Open a folder in the file manager or a file with its default app (double-click, Enter
+    /// and the context menu).
+    pub fn open_node(&mut self, node: u32) {
         let Some(tree) = &self.tree else {
             return;
         };
         let path = tree.path(node);
-        if tree.node(node).is_dir {
-            crate::actions::open_folder_in_file_manager(&path);
+        let is_dir = tree.node(node).is_dir;
+        // An imported CSV or MFT file can name any path at all, so never launch from one.
+        let imported = self.tree_imported;
+        let problem = if self.is_deleted(node) {
+            Some("Already deleted — press Scan to refresh".to_string())
+        } else if !std::path::Path::new(&path).exists() {
+            Some(format!("Not found on disk: {path}"))
+        } else if imported {
+            crate::actions::reveal_entry(&path);
+            Some("Imported scan: showing the location instead of opening".to_string())
+        } else if !crate::actions::open_entry(&path, is_dir) {
+            Some(format!("Could not open {path}"))
         } else {
-            crate::actions::open_with_default(&path);
+            None
+        };
+        if let Some(message) = problem {
+            self.toast = Some((message, self.now + 3.5));
         }
     }
 
@@ -2386,6 +2436,42 @@ impl State {
         if let Some(path) = self.context_target_path(node) {
             crate::actions::reveal_in_file_manager(&path);
         }
+    }
+
+    /// Copy or Cut from the context menu. On a multi-selected row it takes the whole
+    /// selection, like Delete does.
+    pub fn context_clipboard(&mut self, node: u32, cut: bool, tx: &mut rune::Tx) {
+        self.context_menu = None;
+        let ids = if self.multi.as_ref().is_some_and(|m| m.contains(&node)) {
+            self.selection_roots()
+        } else {
+            vec![node]
+        };
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        if cut && ids.contains(&tree.root) {
+            self.toast = Some(("Cannot cut the scan root".into(), self.now + 2.5));
+            return;
+        }
+        let paths: Vec<PathBuf> = ids
+            .into_iter()
+            .filter(|&id| !node_deleted(tree, &self.deleted, id))
+            .map(|id| PathBuf::from(tree.path(id)))
+            .filter(|p| p.exists())
+            .collect();
+        let message = if paths.is_empty() {
+            "Nothing to copy: not found on disk".to_string()
+        } else if !crate::clipboard::put_files(&paths, cut, tx) {
+            "Could not write to the clipboard".to_string()
+        } else {
+            let verb = if cut { "Cut" } else { "Copied" };
+            match paths.as_slice() {
+                [one] => format!("{verb}: {}", one.display()),
+                many => format!("{verb} {} items", many.len()),
+            }
+        };
+        self.toast = Some((message, self.now + 2.5));
     }
 
     pub fn context_copy_path(&mut self, node: u32, tx: &mut rune::Tx) {
@@ -2486,6 +2572,10 @@ impl State {
         let Some(tree) = self.tree.clone() else {
             return false;
         };
+        // Both are drawn over the confirmation, so Enter would confirm something unseen.
+        if self.scanning || self.update_dialog_open {
+            return false;
+        }
         if node == tree.root {
             self.toast = Some(("Cannot delete the scan root".into(), self.now + 2.5));
             return false;
@@ -2702,7 +2792,7 @@ impl State {
         for (i, t) in tiles.iter().enumerate() {
             tile_of_node[t.node as usize] = i as u32;
         }
-        let labels = build_labels(&tree, &tiles);
+        let labels = build_labels(&tree, &tiles, self.basis);
         self.tiles = tiles;
         self.tile_of_node = tile_of_node;
         self.labels = labels;
@@ -3074,7 +3164,7 @@ fn same_scan_source(a: &ScanSource, b: &ScanSource) -> bool {
     }
 }
 
-fn build_labels(tree: &Tree, tiles: &[Tile]) -> Vec<MapLabel> {
+fn build_labels(tree: &Tree, tiles: &[Tile], basis: Basis) -> Vec<MapLabel> {
     let mut out = Vec::new();
     for t in tiles {
         let n = tree.node(t.node);
@@ -3086,7 +3176,7 @@ fn build_labels(tree: &Tree, tiles: &[Tile]) -> Vec<MapLabel> {
                     y: r.y as f32,
                     w: (r.w as f32 - 8.0).max(8.0),
                     h: (t.header as f32).max(12.0),
-                    text: format!("{} ({})", n.name, fmt_bytes(n.size)),
+                    text: format!("{} ({})", n.name, fmt_bytes(basis.of(n))),
                     header: true,
                 });
             }

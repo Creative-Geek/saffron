@@ -1305,7 +1305,7 @@ fn file_row(s: &State, i: usize) -> El {
         .on_press(move |s: &mut State, tx: &mut Tx| s.select_file_list(id, tx))
         .on_double_press(move |s: &mut State, tx: &mut Tx| {
             if tx.mods().is_empty() {
-                s.reveal_node(id, tx);
+                s.open_node(id);
             }
         });
     selectable(shell, id, false)
@@ -1663,7 +1663,7 @@ fn tree_row(s: &State, r: Row) -> El {
                 .on_press(move |s: &mut State, tx: &mut Tx| s.select_node(id, tx))
                 .on_double_press(move |s: &mut State, tx: &mut Tx| {
                     if tx.mods().is_empty() {
-                        s.toggle_dir(id);
+                        s.open_node(id);
                     }
                 })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
@@ -1674,6 +1674,11 @@ fn tree_row(s: &State, r: Row) -> El {
             let id = r.node;
             shell
                 .on_press(move |s: &mut State, tx: &mut Tx| s.select_file(id, tx))
+                .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                    if tx.mods().is_empty() {
+                        s.open_node(id);
+                    }
+                })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
                     s.open_context_menu(id, p.x, p.y)
                 })
@@ -1688,7 +1693,7 @@ fn tree_row(s: &State, r: Row) -> El {
                     }
                 })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
-                    s.open_context_menu(id, p.x, p.y)
+                    s.open_group_menu(id, p.x, p.y)
                 })
         }
     };
@@ -2398,9 +2403,10 @@ fn context_menu(s: &State) -> Option<El> {
         .on_press(|s: &mut State| s.close_context_menu())
         .on_secondary_press(|s: &mut State, _p: PointerPress, _tx: &mut Tx| s.close_context_menu());
 
-    // 6 items (28 px) + 3 separators (9 px) + panel padding (8 px) = 203 px.
+    // 8 items (28 px) + 3 separators (9 px) + panel padding (8 px) = 259 px; a files group
+    // drops Cut, Copy, Delete and one separator.
     let w = 226.0;
-    let h = 204.0;
+    let h = if menu.group { 166.0 } else { 260.0 };
     let x = menu.x.min((s.win_w - w - 6.0).max(4.0)).max(4.0);
     let y = menu.y.min((s.win_h - h - 6.0).max(4.0)).max(4.0);
 
@@ -2443,8 +2449,23 @@ fn context_menu(s: &State) -> Option<El> {
                 move |s, _tx| s.context_reveal(id),
             ));
     }
+    panel = panel.child(context_sep());
+    if !menu.group {
+        panel = panel
+            .child(context_menu_row(
+                "ctx-cut",
+                &icons::CUT,
+                "Cut",
+                move |s, tx| s.context_clipboard(id, true, tx),
+            ))
+            .child(context_menu_row(
+                "ctx-copy",
+                &icons::COPY,
+                "Copy",
+                move |s, tx| s.context_clipboard(id, false, tx),
+            ));
+    }
     panel = panel
-        .child(context_sep())
         .child(context_menu_row(
             "ctx-copy-path",
             &icons::COPY,
@@ -2463,9 +2484,9 @@ fn context_menu(s: &State) -> Option<El> {
             &icons::INFO,
             "Properties",
             move |s, _tx| s.context_properties(id),
-        ))
-        .child(context_sep())
-        .child(context_menu_row(
+        ));
+    if !menu.group {
+        panel = panel.child(context_sep()).child(context_menu_row(
             "ctx-delete",
             &icons::TRASH,
             "Delete",
@@ -2480,6 +2501,7 @@ fn context_menu(s: &State) -> Option<El> {
                 }
             },
         ));
+    }
 
     Some(
         col()
@@ -2697,6 +2719,27 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
                 .on_press(|s: &mut State| s.close_delete_confirm()),
         );
 
+    // Paths often have no spaces, so they must be allowed to break anywhere.
+    let path_line = |path: String| {
+        text(path)
+            .font(body_style())
+            .color(TEXT)
+            .w_full()
+            .wrap_anywhere()
+    };
+    let mut paths = col()
+        .key("delete-paths")
+        .w_full()
+        .max_h((s.win_h - 320.0).clamp(80.0, 300.0))
+        .gap(3.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(path_line(c.path.clone()));
+    const LISTED: usize = 8;
+    for item in c.more.iter().take(LISTED - 1) {
+        paths = paths.child(path_line(item.path.clone()));
+    }
     let mut path_box = col()
         .key("delete-path")
         .w_full()
@@ -2710,11 +2753,7 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
                 .font(small_style())
                 .color(DIM),
         )
-        .child(text(c.path.clone()).font(body_style()).color(TEXT));
-    const LISTED: usize = 8;
-    for item in c.more.iter().take(LISTED - 1) {
-        path_box = path_box.child(text(item.path.clone()).font(body_style()).color(TEXT));
-    }
+        .child(paths);
     if count > LISTED {
         path_box = path_box.child(
             text(format!("…and {} more", count - LISTED))

@@ -76,13 +76,49 @@ pub fn windows_relaunch_params(args: &[String]) -> String {
         .join(" ")
 }
 
+/// The full path of Explorer. A bare `explorer.exe` would be looked up next to Saffron first,
+/// so a planted file there would run with Saffron's administrator rights.
+#[cfg(windows)]
+fn explorer_exe() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer is writable for the length passed.
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if len > 0 && len < buf.len() {
+        std::ffi::OsString::from_wide(&buf[..len])
+    } else {
+        r"C:\Windows".into()
+    };
+    std::path::PathBuf::from(dir).join("explorer.exe")
+}
+
+/// Show an entry without opening it, for imported scans (recorded in tests).
+pub fn reveal_entry(path: &str) -> bool {
+    #[cfg(test)]
+    {
+        REVEALED.with_borrow_mut(|r| r.push(path.to_string()));
+        true
+    }
+    #[cfg(not(test))]
+    {
+        reveal_in_file_manager(path)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static REVEALED: std::cell::RefCell<Vec<String>> = Default::default();
+}
+
 /// Select a file/folder in the OS file manager. Never opens or deletes anything.
 pub fn reveal_in_file_manager(path: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        Command::new("explorer.exe")
+        Command::new(explorer_exe())
             .raw_arg(windows_reveal_arg(path))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -120,13 +156,37 @@ pub fn reveal_in_file_manager(path: &str) -> bool {
     }
 }
 
+/// Open a folder in the file manager, or a file with its default application.
+pub fn open_entry(path: &str, is_dir: bool) -> bool {
+    // Tests record the request instead of launching anything on the host.
+    #[cfg(test)]
+    {
+        OPENED.with_borrow_mut(|o| o.push((path.to_string(), is_dir)));
+        true
+    }
+    #[cfg(not(test))]
+    {
+        if is_dir {
+            open_folder_in_file_manager(path)
+        } else {
+            open_with_default(path)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static OPENED: std::cell::RefCell<Vec<(String, bool)>> = Default::default();
+}
+
 /// Open a folder in the system file manager.
+#[cfg_attr(test, allow(dead_code))]
 pub fn open_folder_in_file_manager(path: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        Command::new("explorer.exe")
+        Command::new(explorer_exe())
             .raw_arg(windows_open_arg(path))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -152,31 +212,9 @@ pub fn open_folder_in_file_manager(path: &str) -> bool {
 pub fn open_with_default(path: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use std::path::Path;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        fn wide(s: &str) -> Vec<u16> {
-            Path::new(s)
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect()
-        }
-        let op = wide("open");
-        let file = wide(path);
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        (res as isize) > 32
+        // Saffron usually runs elevated. Going through Explorer hands the file to the normal
+        // desktop shell, so what it launches does not inherit administrator rights.
+        open_folder_in_file_manager(path)
     }
     #[cfg(target_os = "macos")]
     {

@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.4.0
+
+**Saffron v1.4.0**
+
+- **Treemap shows allocated size by default:** the map and its folder labels now start on the space files take on disk. The **Logical** button switches back.
+- **Open with double-click or Enter:** a folder opens in your file manager and a file opens with its default app. To expand a folder, use the box beside it or the Right arrow. Scans imported from CSV or MFT files only show the location and never launch anything.
+- **Cut and Copy:** right-click a file or folder, or a multi-selection, then paste it in your file manager.
+- **Delete confirmation:** Enter confirms it, and long paths now wrap inside the dialog. A held or modified Enter does nothing.
+- **Safer `[N Files]` rows:** their right-click menu no longer offers Delete, which acted on the whole containing folder.
+
+In v1.3.0, use **Updates → Update Now**. The Windows program is not Authenticode-signed, so SmartScreen may warn on first download. macOS is not packaged yet.
+
+**Full changelog:** https://github.com/Creative-Geek/saffron/compare/v1.3.0...v1.4.0
+
 ## v1.3.0
 
 **Saffron v1.3.0**
