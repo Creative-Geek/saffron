@@ -1,6 +1,6 @@
 [package]
 name = "saffron"
-version = "1.4.0"
+version = "2.0.0"
 edition = "2024"
 description = "Saffron — fast disk usage explorer: native Rune UI and scan engine"
 license = "MIT"

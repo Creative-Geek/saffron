@@ -224,6 +224,30 @@ pub static COMPRESS: Icon = Icon {
     body: r##"<path d="M8 1.8v4M6 4l2 2 2-2M8 14.2v-4M6 12l2-2 2 2M2.6 8h10.8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
 };
 
+pub static EXPAND: Icon = Icon {
+    name: "expand",
+    view: 16.0,
+    body: r##"<path d="M8 6V1.8M6 3.8l2-2 2 2M8 10v4.2M6 12.2l2 2 2-2M2.6 8h10.8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
+
+pub static PIE: Icon = Icon {
+    name: "pie",
+    view: 16.0,
+    body: r##"<path d="M7 3.2A5.3 5.3 0 1 0 12.8 9H7z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9.4 1.9a4.7 4.7 0 0 1 4.7 4.7H9.4z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>"##,
+};
+
+pub static VIEW_TREE: Icon = Icon {
+    name: "view-tree",
+    view: 16.0,
+    body: r##"<path d="M2.2 3.4h6M5.6 8h8.2M5.6 12.6h8.2M3 5.6v7h1" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
+
+pub static VIEW_FILES: Icon = Icon {
+    name: "view-files",
+    view: 16.0,
+    body: r##"<path d="M2.2 3.4h11.6M2.2 6.5h11.6M2.2 9.6h11.6M2.2 12.7h11.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"##,
+};
+
 pub static PAUSE: Icon = Icon {
     name: "pause",
     view: 16.0,
@@ -324,12 +348,4 @@ pub fn file_icon_for_kind(kind: FileKind) -> &'static Icon {
 
 pub fn file_icon(name: &str) -> &'static Icon {
     file_icon_for_kind(file_kind_for_name(name))
-}
-
-pub fn ext_icon(ext: &str) -> &'static Icon {
-    if ext.is_empty() {
-        &FILE
-    } else {
-        file_icon_for_kind(file_kind_for_ext(ext))
-    }
 }

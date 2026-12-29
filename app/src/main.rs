@@ -157,7 +157,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }));
     }
     s.poll_close(tx);
-    if s.anim.is_some() {
+    if s.tip.is_some() && !s.tip_shown {
+        tx.wake_after(std::time::Duration::from_millis(60));
+    }
+    if s.anim.is_some() || s.flight.is_some() {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
     changed
@@ -350,9 +353,6 @@ fn scene_tasks(s: &mut State) {
     first.progress.set_totals(90_412, 34_359_738_368);
     first.progress.add(31_207, 12_884_901_888);
     first.progress.add_changed(5_368_709_120);
-    first
-        .progress
-        .set_current("/home/me/.cache/uv/archive-v0/torch/lib/libtorch_cpu.so");
     first.shown = first.progress.snapshot();
     // The sender is kept so the scene stays "running".
     let (tx, rx) = std::sync::mpsc::channel();
@@ -385,18 +385,32 @@ fn scene_close(s: &mut State) {
     s.confirm_close = true;
 }
 
-fn scene_compress(s: &mut State) {
-    let node = sample_items(s).first().map_or(0, |i| i.node);
-    s.open_compress(node);
-    s.fake_compress_backend();
+/// The icon of a new task halfway to the task button.
+fn scene_flying(s: &mut State) {
+    use state::{FLY_SECS, Flight};
+    scene_tasks(s);
+    s.tasks_open = false;
+    s.flight = Some(Flight {
+        kind: jobs::Kind::Compress,
+        from: (150.0, 200.0),
+        start: Some(s.now - FLY_SECS * 0.45),
+    });
 }
 
 fn scene_settings(s: &mut State) {
-    s.open_settings();
+    s.open_settings(state::SettingsTab::General);
+}
+
+fn scene_settings_view(s: &mut State) {
+    s.open_settings(state::SettingsTab::View);
+}
+
+fn scene_settings_compression(s: &mut State) {
+    s.open_settings(state::SettingsTab::Compression);
 }
 
 fn scene_about(s: &mut State) {
-    s.open_about();
+    s.open_settings(state::SettingsTab::About);
 }
 
 fn scene_map_hidden(s: &mut State) {
@@ -471,7 +485,7 @@ fn scene_selected_root(s: &mut State) {
 fn scene_updates(s: &mut State) {
     s.update_dialog_open = true;
     s.update_status = crate::update::UpdateStatus::UpToDate {
-        latest: "v1.1.0".into(),
+        latest: concat!("v", env!("CARGO_PKG_VERSION")).into(),
     };
 }
 
@@ -598,14 +612,17 @@ fn app_spec() -> AppSpec<State> {
             ("root", scene_selected_root),
             ("tasks", scene_tasks),
             ("close", scene_close),
-            ("compress", scene_compress),
+            ("flying", scene_flying),
             ("settings", scene_settings),
+            ("settings-view", scene_settings_view),
+            ("settings-compression", scene_settings_compression),
             ("about", scene_about),
             ("map-hidden", scene_map_hidden),
         ],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
+        min_size: Some((800.0, 480.0)),
         ..AppSpec::new(util::APP_NAME, (WIN_W, WIN_H), from_env, view::view)
     }
 }

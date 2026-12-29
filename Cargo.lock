@@ -2320,7 +2320,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "saffron"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "libc",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "saffron-engine"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "globset",
  "libc",

@@ -278,15 +278,18 @@ pub fn tile_rgb(tree: &Tree, tile: &Tile) -> [u8; 3] {
         };
         hsl_to_rgb(h, s, l)
     } else {
-        let ext = extension_of(&n.name);
-        let idx = if ext.is_empty() {
-            10usize
-        } else {
-            (hue_for(ext) as usize) % FILE_HUES.len()
-        };
-        let h = FILE_HUES[idx];
-        hsl_to_rgb(h, 60.0, 47.0)
+        file_rgb(extension_of(&n.name))
     }
+}
+
+/// Fill colour for files with this extension (empty for none).
+pub fn file_rgb(ext: &str) -> [u8; 3] {
+    let idx = if ext.is_empty() {
+        10usize
+    } else {
+        (hue_for(ext) as usize) % FILE_HUES.len()
+    };
+    hsl_to_rgb(FILE_HUES[idx], 60.0, 47.0)
 }
 
 /// HSL (hue degrees, saturation/lightness percent) to sRGB bytes.

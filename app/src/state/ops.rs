@@ -1,84 +1,36 @@
-//! Tasks (delete, compress), the compress dialog, settings and closing the window.
+//! Tasks (delete, compress), settings and closing the window.
 
-use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, TryRecvError};
 
 use rune::{CloseResponse, TextEdit, Tx};
-use saffron_engine::compress::{
-    self, Backend, Codec, Estimate, Excludes, Operation, Plan, PlanOptions,
-};
+use saffron_engine::compress::{self, Excludes};
 use saffron_engine::{CancelToken, Tree};
 
 use super::{DeleteItem, Install, ScanSource, State};
-use crate::jobs::{End, Job, Kind, Outcome, Poll, Status, Task, Work};
+use crate::jobs::{End, Job, Kind, Outcome, Poll, Status, Task, Work, prepare_compress};
 use crate::settings::Settings;
-use crate::util::*;
 
 /// Whether this system has file compression Saffron can use at all.
 pub const CAN_COMPRESS: bool = cfg!(any(windows, target_os = "linux"));
 
-/// Longest the prediction in the compress dialog may take.
-const ESTIMATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the icon of a new task takes from its folder to the task button, and how long the
+/// button lights up afterwards.
+pub const FLY_SECS: f64 = 0.7;
+pub const GLOW_SECS: f64 = 0.5;
 
-enum DialogNews {
-    Backend(Result<Backend, String>),
-    Plan(Arc<Plan>),
-    Estimate(Option<Estimate>),
+/// The icon of a new task on its way to the task button.
+pub struct Flight {
+    pub kind: Kind,
+    pub from: (f32, f32),
+    pub start: Option<f64>,
 }
 
-/// The Compress dialog. Looking through the files runs on a worker; `None` fields are still
-/// being worked out.
-pub struct CompressDialog {
-    pub items: Vec<DeleteItem>,
-    pub name: String,
-    pub uncompress: bool,
-    /// Chosen strength; the setting applies until the user picks one here.
-    pub codec: Option<Codec>,
-    pub new_files: bool,
-    pub include_games: bool,
-    pub backend: Option<Result<Backend, String>>,
-    pub plan: Option<Arc<Plan>>,
-    pub estimate: Option<Option<Estimate>>,
-    /// The worker died.
-    pub failed: bool,
-    rx: Option<mpsc::Receiver<DialogNews>>,
-    cancel: CancelToken,
-}
-
-impl Drop for CompressDialog {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-impl CompressDialog {
-    pub fn ready(&self) -> bool {
-        matches!(&self.backend, Some(Ok(b)) if !self.uncompress || b.can_uncompress())
-            && self.plan.as_ref().is_some_and(|p| p.file_count() > 0)
-    }
-
-    fn take_news(&mut self) -> bool {
-        let Some(rx) = &self.rx else {
-            return false;
-        };
-        let mut changed = false;
-        loop {
-            match rx.try_recv() {
-                Ok(DialogNews::Backend(b)) => self.backend = Some(b),
-                Ok(DialogNews::Plan(p)) => self.plan = Some(p),
-                Ok(DialogNews::Estimate(e)) => self.estimate = Some(e),
-                Err(TryRecvError::Empty) => return changed,
-                Err(TryRecvError::Disconnected) => {
-                    let can = !matches!(self.backend, Some(Err(_)));
-                    self.failed = can && self.plan.is_none();
-                    self.rx = None;
-                    return true;
-                }
-            }
-            changed = true;
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    View,
+    Compression,
+    About,
 }
 
 /// Entries below `nodes` that no longer exist on disk, topmost only.
@@ -117,8 +69,9 @@ fn gone_from_disk(tree: &Tree, nodes: &[u32]) -> Vec<u32> {
 impl State {
     // ── tasks ───────────────────────────────────────────────────────────────────────────
 
-    /// Queue a task unless something unfinished works on the same files.
-    fn start_job(&mut self, job: Job) -> Option<u64> {
+    /// Queue a task unless something unfinished works on the same files. `from` is where in the
+    /// window it was asked for.
+    fn start_job(&mut self, job: Job, from: (f32, f32)) -> Option<u64> {
         let updating = self.installing.as_ref().is_some_and(|i| i.error.is_none());
         let problem = if updating || self.closing {
             Some("Saffron is about to close. Try again afterwards.".to_string())
@@ -131,6 +84,11 @@ impl State {
             self.toast = Some((problem, self.now + 5.0));
             return None;
         }
+        self.flight = Some(Flight {
+            kind: job.kind,
+            from,
+            start: None,
+        });
         let id = self.jobs.add(job);
         self.poll_jobs();
         Some(id)
@@ -154,7 +112,8 @@ impl State {
         if permanent || !cfg!(windows) {
             job.progress.set_totals(files, 0);
         }
-        self.start_job(job);
+        // From the middle, where the question was just answered.
+        self.start_job(job, (self.win_w / 2.0, self.win_h / 2.0));
     }
 
     pub fn toggle_pause(&mut self, id: u64) {
@@ -168,7 +127,7 @@ impl State {
 
     pub fn stop_job(&mut self, id: u64) {
         if let Some(job) = self.jobs.get(id) {
-            job.control.stop();
+            job.stop();
         }
     }
 
@@ -218,8 +177,8 @@ impl State {
         let (removed, left) = match outcome {
             Outcome::Delete { removed, left, .. } => (removed, left),
             Outcome::Crashed if deleting => (Vec::new(), items.iter().map(|i| i.node).collect()),
-            Outcome::Crashed => return,
-            Outcome::Compress(report) => {
+            Outcome::Crashed | Outcome::Refused(_) => return,
+            Outcome::Compress(report, _) => {
                 if same_scan && !report.updates.is_empty() {
                     self.new_sizes.push((self.generation, report.updates));
                 }
@@ -298,13 +257,14 @@ impl State {
         self.new_sizes.push((self.generation, updates));
     }
 
-    // ── compress dialog ─────────────────────────────────────────────────────────────────
+    // ── compress ────────────────────────────────────────────────────────────────────────
 
     /// Find out in the background whether the scanned drive can compress files, for the menu.
     pub(super) fn check_compress_support(&mut self) {
         self.compress_support = None;
         self.support_task = None;
-        if !CAN_COMPRESS || self.tree_imported {
+        // Folders scanned together can be on different drives; each task checks its own.
+        if !CAN_COMPRESS || self.tree_imported || matches!(self.source, ScanSource::Multiple(_)) {
             return;
         }
         let path = self.source.primary_path();
@@ -324,13 +284,22 @@ impl State {
         }
     }
 
-    /// Open the dialog for `node`, or for the whole selection when `node` is part of it.
-    pub fn open_compress(&mut self, node: u32) {
-        self.context_menu = None;
+    pub fn can_uncompress(&self) -> bool {
+        !matches!(&self.compress_support, Some(Ok(b)) if !b.can_uncompress())
+    }
+
+    /// Compress or uncompress `node`, or the whole selection when `node` is part of it, with the
+    /// strength and exclusions from the settings.
+    pub fn compress_node(&mut self, node: u32, uncompress: bool) {
+        let menu = self.context_menu.take();
         if !CAN_COMPRESS || self.tree_imported || self.scanning {
             return;
         }
-        let Some(tree) = &self.tree else {
+        if let Some(reason) = self.compress_blocker() {
+            self.toast = Some((reason.to_string(), self.now + 8.0));
+            return;
+        }
+        let Some(tree) = self.tree.clone() else {
             return;
         };
         let mut ids = if self.multi.as_ref().is_some_and(|m| m.contains(&node)) {
@@ -351,137 +320,35 @@ impl State {
                 is_dir: tree.node(node).is_dir,
             })
             .collect();
-        let name = match items.as_slice() {
-            [] => {
-                self.toast = Some(("Already deleted".into(), self.now + 2.5));
-                return;
-            }
-            [one] => file_label(&one.path),
-            many => format!("{} items", fmt_thousands(many.len() as u64)),
-        };
+        if items.is_empty() {
+            self.toast = Some(("Already deleted".into(), self.now + 2.5));
+            return;
+        }
         self.properties_node = None;
-        self.compress_dialog = Some(CompressDialog {
-            items,
-            name,
-            uncompress: false,
-            codec: None,
-            new_files: false,
-            // DirectStorage is a Windows feature.
-            include_games: !cfg!(windows) || !self.settings.protect_games,
-            backend: None,
-            plan: None,
-            estimate: None,
-            failed: false,
-            rx: None,
-            cancel: CancelToken::new(),
-        });
-        self.prepare_compress(true);
-    }
-
-    pub fn close_compress(&mut self) {
-        self.compress_dialog = None;
-    }
-
-    pub fn set_dialog_uncompress(&mut self, uncompress: bool) {
-        if let Some(d) = &mut self.compress_dialog
-            && d.uncompress != uncompress
-        {
-            d.uncompress = uncompress;
-            self.prepare_compress(true);
-        }
-    }
-
-    pub fn set_dialog_codec(&mut self, codec: Codec) {
-        if let Some(d) = &mut self.compress_dialog
-            && d.codec != Some(codec)
-        {
-            d.codec = Some(codec);
-            self.prepare_compress(false);
-        }
-    }
-
-    pub fn toggle_dialog_games(&mut self) {
-        if let Some(d) = &mut self.compress_dialog {
-            d.include_games = !d.include_games;
-            self.prepare_compress(true);
-        }
-    }
-
-    pub fn toggle_dialog_new_files(&mut self) {
-        if let Some(d) = &mut self.compress_dialog {
-            d.new_files = !d.new_files;
-        }
-    }
-
-    /// (Re)start the worker that lists the files and predicts the saving.
-    fn prepare_compress(&mut self, new_plan: bool) {
-        let (Some(d), Some(tree)) = (&mut self.compress_dialog, self.tree.clone()) else {
-            return;
+        let kind = if uncompress {
+            Kind::Uncompress
+        } else {
+            Kind::Compress
         };
-        d.cancel.cancel();
-        d.cancel = CancelToken::new();
-        d.estimate = None;
-        d.failed = false;
-        if new_plan {
-            d.plan = None;
-        }
-        let (tx, rx) = mpsc::channel();
-        d.rx = Some(rx);
-        let (backend, old_plan, cancel) = (d.backend.clone(), d.plan.clone(), d.cancel.clone());
-        let (uncompress, codec) = (d.uncompress, d.codec);
-        let include_direct_storage = d.include_games;
-        let nodes: Vec<u32> = d.items.iter().map(|i| i.node).collect();
-        let paths: Vec<String> = d.items.iter().map(|i| i.path.clone()).collect();
-        let settings = self.settings.clone();
-        let work = move |wake: &dyn Fn()| {
-            let send = |news| {
-                let _ = tx.send(news);
-                wake();
-            };
-            let backend = backend.unwrap_or_else(|| support_for(&paths));
-            send(DialogNews::Backend(backend.clone()));
-            let Ok(backend) = backend else {
-                return;
-            };
-            let plan = match old_plan {
-                Some(plan) => plan,
-                None => {
-                    let opts = PlanOptions {
-                        excludes: Excludes::parse(&settings.excludes).unwrap_or_default(),
-                        include_direct_storage,
-                        everything: uncompress,
-                    };
-                    match compress::plan(&tree, &nodes, &opts, &cancel) {
-                        Some(plan) => Arc::new(plan),
-                        None => return,
-                    }
-                }
-            };
-            // Let go of the scan before the slow part, so sizes can be updated meanwhile.
-            drop(tree);
-            send(DialogNews::Plan(plan.clone()));
-            if !uncompress {
-                let codec = codec.unwrap_or(settings.codec(backend));
-                let guess = compress::estimate(&plan, codec, ESTIMATE_LIMIT, &cancel);
-                send(DialogNews::Estimate(guess));
-            }
+        let cancel = CancelToken::new();
+        let work = Work::Compress {
+            ready: prepare_compress(
+                tree,
+                &items,
+                uncompress,
+                &self.settings,
+                &cancel,
+                self.headless_sync,
+            ),
+            known: crate::settings::known_path().filter(|_| !self.headless_sync),
         };
-        if self.headless_sync {
-            work(&|| {});
-            d.take_news();
-            return;
+        let mut job = Job::new(kind, items, self.generation, work);
+        job.cancel = cancel;
+        let from = menu.map_or((self.win_w / 2.0, self.win_h / 2.0), |m| (m.x, m.y));
+        let stop = job.cancel.clone();
+        if self.start_job(job, from).is_none() {
+            stop.cancel();
         }
-        let waker = self.waker.clone();
-        // Without a thread the sender is dropped and the dialog says that it failed.
-        let _ = std::thread::Builder::new().spawn(move || {
-            let wake = || {
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
-            work(&wake);
-            wake();
-        });
     }
 
     pub(super) fn poll_compress(&mut self) -> bool {
@@ -498,73 +365,16 @@ impl State {
             }
         }
         changed
-            | self
-                .compress_dialog
-                .as_mut()
-                .is_some_and(CompressDialog::take_news)
     }
 
-    /// Show the dialog as on a drive that supports it, for snapshots on any machine.
-    pub fn fake_compress_backend(&mut self) {
-        if let Some(d) = &mut self.compress_dialog {
-            d.backend = Some(Ok(if cfg!(windows) {
-                Backend::Wof
-            } else {
-                Backend::Btrfs { uncompress: true }
-            }));
-            self.prepare_compress(true);
-        }
-    }
+    // ── settings ────────────────────────────────────────────────────────────────────────
 
-    /// The strength the dialog would use now.
-    pub fn dialog_codec(&self) -> Option<Codec> {
-        let d = self.compress_dialog.as_ref()?;
-        match (&d.backend, d.codec) {
-            (_, Some(codec)) => Some(codec),
-            (Some(Ok(backend)), None) => Some(self.settings.codec(*backend)),
-            _ => None,
-        }
-    }
-
-    pub fn start_compress(&mut self) {
-        let codec = self.dialog_codec();
-        let Some(d) = self.compress_dialog.as_ref().filter(|d| d.ready()) else {
-            return;
-        };
-        let (Some(plan), Some(codec)) = (d.plan.clone(), codec) else {
-            return;
-        };
-        let (kind, operation) = if d.uncompress {
-            (Kind::Uncompress, Operation::Uncompress)
-        } else {
-            let new_files = d.new_files;
-            (Kind::Compress, Operation::Compress { codec, new_files })
-        };
-        let known = crate::settings::known_path().filter(|_| !self.headless_sync);
-        let work = Work::Compress {
-            plan: plan.clone(),
-            operation,
-            known,
-        };
-        let job = Job::new(kind, d.items.clone(), self.generation, work);
-        job.progress.set_totals(plan.file_count(), plan.bytes);
-        if self.start_job(job).is_some() {
-            self.compress_dialog = None;
-            self.tasks_open = true;
-        }
-    }
-
-    // ── settings and about ──────────────────────────────────────────────────────────────
-
-    pub fn open_settings(&mut self) {
+    pub fn open_settings(&mut self, tab: SettingsTab) {
         self.close_popups();
         self.excludes_edit = TextEdit::new(self.settings.excludes.clone());
+        self.excludes_open = false;
+        self.settings_tab = tab;
         self.settings_open = true;
-    }
-
-    pub fn open_about(&mut self) {
-        self.close_popups();
-        self.about_open = true;
     }
 
     fn close_popups(&mut self) {
@@ -573,7 +383,6 @@ impl State {
         self.properties_node = None;
         self.search_open = false;
         self.tasks_open = false;
-        self.about_open = false;
         self.close_settings();
     }
 
@@ -596,8 +405,6 @@ impl State {
         } else if text != self.settings.excludes {
             self.change_settings(|s| s.excludes = text);
         }
-        // Opened from the compress dialog: the files it lists may be others now.
-        self.prepare_compress(true);
     }
 
     /// Change settings, apply them to the open window and save them.
@@ -637,11 +444,6 @@ impl State {
         if old.is_none_or(|o| o.sort != s.sort) && self.sort_key != s.sort {
             self.set_sort(s.sort);
         }
-        if let Some(d) = &mut self.compress_dialog
-            && old.is_none_or(|o| o.protect_games != s.protect_games)
-        {
-            d.include_games = !cfg!(windows) || !s.protect_games;
-        }
     }
 
     pub fn set_show_map(&mut self, show: bool) {
@@ -661,7 +463,6 @@ impl State {
         if self.jobs.is_busy() {
             self.close_popups();
             self.confirm_delete = None;
-            self.compress_dialog = None;
             self.confirm_close = true;
             CloseResponse::Defer
         } else {
@@ -700,10 +501,8 @@ impl State {
     pub fn modal_open(&self) -> bool {
         self.confirm_close
             || self.confirm_delete.is_some()
-            || self.compress_dialog.is_some()
             || self.update_dialog_open
             || self.settings_open
-            || self.about_open
             || self.properties_node.is_some()
     }
 
@@ -717,10 +516,6 @@ impl State {
             self.close_delete_confirm();
         } else if self.settings_open {
             self.close_settings();
-        } else if self.about_open {
-            self.about_open = false;
-        } else if self.compress_dialog.is_some() {
-            self.close_compress();
         } else if self.context_menu.is_some() {
             self.close_context_menu();
         } else if self.properties_node.is_some() {
@@ -746,23 +541,4 @@ impl State {
         }
         false
     }
-}
-
-fn support_for(paths: &[String]) -> Result<Backend, String> {
-    let mut found = Err("Nothing to check".to_string());
-    let mut checked = std::collections::HashSet::new();
-    for path in paths {
-        let path = Path::new(path);
-        // Entries of one folder are on one drive, except for a drive root itself.
-        if checked.insert(path.parent()) || path.parent().is_none() {
-            found = Ok(compress::support(path)?);
-        }
-    }
-    found
-}
-
-fn file_label(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .map_or(path.to_string(), |n| n.to_string_lossy().into_owned())
 }

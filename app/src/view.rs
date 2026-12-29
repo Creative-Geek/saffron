@@ -1,5 +1,5 @@
-//! Rune view for saffron: start screen, neutral desktop-style chrome, tree table with
-//! icons, full-width cached treemap, resizable extensions panel, status bar, context menu,
+//! Rune view for saffron: start screen, one toolbar, tree table with icons, full-width
+//! cached treemap, resizable extensions panel, path bar with the task button, context menu,
 //! properties dialog, search popup, tooltip and scanning overlay.
 
 mod dialogs;
@@ -18,8 +18,8 @@ use saffron_engine::treemap;
 
 use crate::icons;
 use crate::state::{
-    Basis, CAN_COMPRESS, DepthMode, FileSort, MapLabel, Row, RowKind, ScanSource, State, ViewMode,
-    row_key,
+    CAN_COMPRESS, FLY_SECS, FileSort, MapLabel, Row, RowKind, ScanSource, SettingsTab, State,
+    ViewMode, row_key,
 };
 use crate::update::{self, UpdateStatus};
 use crate::util::*;
@@ -37,7 +37,7 @@ fn bold_style() -> TextStyle {
     TextStyle::new(12.5, 600.0)
 }
 fn dir_style() -> TextStyle {
-    TextStyle::new(12.5, 500.0)
+    TextStyle::new(12.5, 450.0)
 }
 fn title_style() -> TextStyle {
     TextStyle::new(14.5, 700.0)
@@ -148,8 +148,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let win_w = cx.window_width();
     let types_max = (win_w * TYPES_MAX_FRAC).max(TYPES_MIN_W);
     let types_w = s.types_w.clamp(TYPES_MIN_W, types_max);
-    let main_h =
-        (cx.window_height() - HEADER_H - SCAN_BAR_H - CRUMBS_H - FOOTER_H - 4.0).max(120.0);
+    let main_h = (cx.window_height() - HEADER_H - FOOTER_H - 2.0).max(120.0);
     let tree_h = ((main_h - SPLITTER_H) * s.split_frac)
         .round()
         .clamp(60.0, (main_h - SPLITTER_H - 90.0).max(60.0));
@@ -166,10 +165,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .child(header(s))
-        .child(divider())
-        .child(scan_bar(s))
-        .child(divider())
-        .child(crumbs(s))
         .child(divider());
 
     // Results layout: tree + resizable extensions panel side by side on top; the treemap spans
@@ -230,30 +225,91 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(close) = dialogs::close_dialog(s) {
         root = root.child(close);
     }
+    if let Some(icon) = flight(s) {
+        root = root.child(icon);
+    }
+    if let Some(tip) = tip(s) {
+        root = root.child(tip);
+    }
     root
 }
 
-fn info_row(label: &str, value: String) -> El {
-    row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(
-            text(label)
-                .font(small_style())
-                .color(DIM)
-                .w(96.0)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            text(value)
-                .font(body_style())
-                .color(TEXT)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
+/// The icon of a new task flying in an arc from where it was started to the task button.
+fn flight(s: &State) -> Option<El> {
+    let f = s.flight.as_ref()?;
+    let t = ((s.now - f.start?) / FLY_SECS) as f32;
+    if t >= 1.0 {
+        return None;
+    }
+    let t = t.max(0.0);
+    let e = t * t * (3.0 - 2.0 * t);
+    let (x0, y0) = f.from;
+    let (x1, y1) = (s.win_w - 26.0, s.win_h - FOOTER_H / 2.0);
+    // Lift off first, then fall towards the button.
+    let top = (y0.min(y1) - 220.0).max(-0.6 * y0);
+    let (xm, ym) = (x0 + (x1 - x0) * 0.45, top);
+    let at = |a: f32, b: f32, c: f32| (1.0 - e).powi(2) * a + 2.0 * e * (1.0 - e) * b + e * e * c;
+    let size = 34.0 - 14.0 * e;
+    Some(
+        el().key("flight")
+            .absolute(at(x0, xm, x1) - size / 2.0, at(y0, ym, y1) - size / 2.0)
+            .size(size, size)
+            .center()
+            .radius(size / 2.0)
+            .fill(rgb(0xf0c04a))
+            .shadow(3.0, 10.0, black_alpha(0.5))
+            .opacity((t * 8.0).min(1.0))
+            .child(icon(dialogs::job_icon(f.kind), size * 0.58).color(BG)),
+    )
+}
+
+/// The name of the icon button the pointer rests on.
+fn tip(s: &State) -> Option<El> {
+    let (key, label, _) = s.tip.filter(|_| s.tip_shown)?;
+    let side = if key == "tasks-btn" {
+        Side::Top
+    } else {
+        Side::Bottom
+    };
+    Some(
+        el().key("tip")
+            .anchored(key, side, Align::Center, 6.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(4.0)
+            .fill(PANEL3)
+            .border(1.0, BORDER)
+            .shadow(3.0, 10.0, black_alpha(0.4))
+            .child(text(label).font(small_style()).color(TEXT)),
+    )
+}
+
+/// Show `label` when the pointer rests on `button`, which has the key `key`.
+fn with_tip(button: El, key: &'static str, label: &'static str) -> El {
+    button
+        .label(label)
+        .on_hover_change(move |s: &mut State, inside: bool, _tx: &mut Tx| {
+            s.tip_shown = false;
+            if inside {
+                s.tip = Some((key, label, None));
+            } else if s.tip.is_some_and(|t| t.0 == key) {
+                s.tip = None;
+            }
+        })
+}
+
+/// A quiet icon-only button for the toolbar.
+fn tool_button(key: &'static str, ic: &'static Icon, label: &'static str, on: bool) -> El {
+    let b = el()
+        .key(key)
+        .role("button")
+        .size(30.0, 28.0)
+        .center()
+        .radius(4.0)
+        .fill(if on { PANEL3 } else { PANEL })
+        .hover_fill(rgb(0x41414b))
+        .child(icon(ic, 16.0).color(if on { TEXT } else { DIM }));
+    with_tip(b, key, label)
 }
 
 fn current_dir_hint(s: &State) -> Option<std::path::PathBuf> {
@@ -326,31 +382,15 @@ fn source_menu_label(s: &State) -> String {
                 .iter()
                 .find(|d| d.path.eq_ignore_ascii_case(&text))
                 .map(|d| d.label.clone())
-                .unwrap_or_else(|| format!("<Folder> {text}"))
+                .unwrap_or_else(|| text.into_owned())
         }
-        ScanSource::Multiple(v) => format!("<Multiple> {} folders", v.len()),
-        ScanSource::MftFile(p) => format!("<MFT file> {}", file_name_string(p)),
-        ScanSource::CsvFile(p) => format!("<CSV file> {}", file_name_string(p)),
+        ScanSource::Multiple(v) => format!("{} folders", v.len()),
+        ScanSource::MftFile(p) | ScanSource::CsvFile(p) => file_name_string(p),
     }
 }
 
-fn source_selection_display(s: &State) -> String {
-    match displayed_source(s) {
-        ScanSource::Directory(p) => {
-            let text = p.to_string_lossy();
-            s.drives
-                .iter()
-                .find(|d| d.path.eq_ignore_ascii_case(&text))
-                .map(|d| d.label.clone())
-                .unwrap_or_else(|| format!("<Folder> {text}"))
-        }
-        ScanSource::Multiple(v) => format!("<Folder> {} folders selected", v.len()),
-        ScanSource::MftFile(p) => format!("<MFT file> {}", p.display()),
-        ScanSource::CsvFile(p) => format!("<CSV file> {}", p.display()),
-    }
-}
-
-fn scan_bar(s: &State) -> El {
+/// What to scan, the Scan button and how full the drive is.
+fn scan_controls(s: &State, bar: El) -> El {
     let menu_label = source_menu_label(s);
     let menu_icon = match displayed_source(s) {
         ScanSource::Directory(p)
@@ -368,7 +408,7 @@ fn scan_bar(s: &State) -> El {
     let select_btn = el()
         .key("drive-select")
         .role("button")
-        .w(360.0)
+        .w((s.win_w * 0.18).clamp(130.0, 260.0))
         .h(28.0)
         .px(9.0)
         .items_center()
@@ -399,62 +439,60 @@ fn scan_bar(s: &State) -> El {
         .key("scan-btn")
         .role("button")
         .h(28.0)
-        .px(16.0)
+        .px(14.0)
         .gap(6.0)
         .items_center()
         .justify_center()
         .radius(4.0)
         .fill(PANEL3)
-        .border(1.0, rgb(0x9898a2))
+        .border(1.0, BORDER)
         .hover_fill(rgb(0x55555f))
         .child(icon(&icons::SEARCH, 14.0).color(Color::WHITE))
         .child(text("Scan").font(bold_style()).color(Color::WHITE))
         .on_press(|s: &mut State| s.scan_from_start());
 
-    let selection_display = source_selection_display(s);
-    let total_txt = s
-        .drive_info
-        .map(|d| fmt_bytes(d.total))
-        .unwrap_or_else(|| "—".to_string());
-    let used_txt = s
-        .drive_info
-        .map(|d| format!("{} ({:.1}%)", fmt_bytes(d.used()), d.used_pct()))
-        .unwrap_or_else(|| "—".to_string());
-    let free_txt = s
-        .drive_info
-        .map(|d| format!("{} ({:.1}%)", fmt_bytes(d.free), d.free_pct()))
-        .unwrap_or_else(|| "—".to_string());
-    let info_col = col()
-        .key("scan-info")
-        .w(440.0)
-        .shrink()
-        .gap(4.0)
-        .child(info_row("Selection:", selection_display))
-        .child(info_row("Total Space:", total_txt))
-        .child(info_row("Space Used:", used_txt))
-        .child(info_row("Space Free:", free_txt));
+    bar.child(select_btn).child(scan_btn).child(capacity(s))
+}
 
-    row()
-        .key("scan-select")
-        .w_full()
-        .h(SCAN_BAR_H)
-        .px(16.0)
-        .gap(16.0)
+fn capacity(s: &State) -> El {
+    let mut out = row()
+        .key("scan-info")
+        .pl(6.0)
+        .gap(9.0)
         .items_center()
-        .fill(PANEL)
-        .child(
-            row()
-                .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .clip_soft(0.0);
+    // The first thing to go in a narrow window.
+    if let Some(d) = s
+        .drive_info
+        .filter(|_| s.win_w >= 960.0 || s.tree.is_none())
+    {
+        const W: f32 = 130.0;
+        let used = (d.used_pct() as f32 / 100.0).clamp(0.0, 1.0);
+        let color = if used > 0.9 { DANGER } else { rgb(0x8c8c97) };
+        out = out
+            .child(
+                el().w(W)
+                    .h(6.0)
+                    .radius(3.0)
+                    .fill(PANEL3)
+                    .clip_rounded(3.0)
+                    .child(el().absolute(0.0, 0.0).w(W * used).h(6.0).fill(color)),
+            )
+            .child(
+                text(format!(
+                    "{} free of {}",
+                    fmt_bytes(d.free),
+                    fmt_bytes(d.total)
+                ))
+                .font(small_style())
+                .color(DIM)
                 .shrink()
-                .min_w(0.0)
-                .gap(8.0)
-                .items_center()
-                .child(text("Select:").font(body_style()).color(TEXT))
-                .child(select_btn)
-                .child(scan_btn),
-        )
-        .child(el().w(1.0).h(60.0).fill(DIVIDER))
-        .child(info_col)
+                .truncate(),
+            );
+    }
+    out
 }
 
 fn start_center(s: &State) -> El {
@@ -470,11 +508,6 @@ fn start_center(s: &State) -> El {
             text("Ready to Scan")
                 .font(TextStyle::new(22.0, 700.0))
                 .color(TEXT),
-        )
-        .child(
-            text("Select a drive and click Scan, or pick a folder or source from the Select menu.")
-                .font(body_style())
-                .color(DIM),
         );
     if let Some(err) = &s.scan_error {
         let cancelled = err == "Scan cancelled";
@@ -490,13 +523,11 @@ fn start_center(s: &State) -> El {
                     .color(if cancelled { TEXT } else { DANGER }),
             );
     } else {
-        let hint = if cfg!(windows) {
-            "Saffron asks for Administrator access on launch for the fast NTFS MFT scan. \
-             If elevation is declined, drive roots and folders use the directory walker."
-        } else {
-            "Scans run in-process with the fast parallel directory walker."
-        };
-        center = center.child(text(hint).font(small_style()).color(DIM2));
+        center = center.child(
+            text("Choose a drive or folder, then press Scan.")
+                .font(body_style())
+                .color(DIM),
+        );
     }
     center
 }
@@ -601,7 +632,7 @@ fn scan_dropdown(s: &State) -> El {
         .child(picker_option(
             "pick-mft",
             &icons::DRIVE,
-            "MFT file...",
+            "Open MFT file...",
             |s: &mut State, tx: &mut Tx| {
                 s.picker_open = false;
                 let mut opts = FileDialogOptions::new()
@@ -625,7 +656,7 @@ fn scan_dropdown(s: &State) -> El {
         .child(picker_option(
             "pick-csv",
             &icons::TYPE_LIST,
-            "CSV file...",
+            "Open CSV file...",
             |s: &mut State, tx: &mut Tx| {
                 s.picker_open = false;
                 let mut opts = FileDialogOptions::new()
@@ -643,76 +674,13 @@ fn scan_dropdown(s: &State) -> El {
                 });
             },
         ));
-    list
-}
-
-fn start_screen(s: &State) -> El {
-    let mut root = col()
-        .key("start-screen")
-        .w_full()
-        .h_full()
-        .fill(BG)
-        .child(header(s))
-        .child(divider())
-        .child(scan_bar(s))
-        .child(divider())
-        .child(start_center(s));
-    if s.picker_open {
-        root = root.child(scan_dropdown(s));
-    }
-    root
-}
-
-fn header(s: &State) -> El {
-    let mut r = row()
-        .key("header")
-        .w_full()
-        .h(HEADER_H)
-        .px(12.0)
-        .gap(10.0)
-        .items_center()
-        .fill(PANEL)
-        .child(icon(&icons::BRAND, 20.0))
-        .child(text(APP_NAME).font(title_style()).color(TEXT))
-        .child(
-            text(format!("v{APP_VERSION}"))
-                .font(small_style())
-                .color(DIM2),
-        );
     if s.tree.is_some() {
-        let meta = s.meta_text();
-        let search = text_input(&s.search, type_::BODY)
-            .key("search")
-            .label(if s.view_mode == ViewMode::Files {
-                "Filter files by name or path"
-            } else {
-                "Search this scan"
-            })
-            .placeholder(
-                if s.view_mode == ViewMode::Files {
-                    "Filter files by name or path  ( / )"
-                } else {
-                    "Search this scan  ( / )"
-                },
-                DIM,
-            )
-            .color(TEXT)
-            .align_y(Align::Center)
-            .w(260.0)
-            .h(28.0)
-            .px(8.0)
-            .radius(4.0)
-            .fill(PANEL2)
-            .border(1.0, BORDER)
-            .focus_border(ACCENT)
-            .on_edit(|s: &mut State| &mut s.search)
-            .on_submit(|s: &mut State, _tx: &mut Tx| s.search_submit());
-        let types = icon_button("types-btn", &icons::TYPE_LIST, "Types", s.show_types)
-            .on_press(|s: &mut State| s.toggle_types());
-        let map = icon_button("map-btn", &icons::MAP, "Map", s.show_map)
-            .on_press(|s: &mut State| s.set_show_map(!s.show_map));
-        let export_csv = icon_button("export-csv-btn", &icons::SAVE, "Export CSV", false).on_press(
+        list = list.child(picker_sep()).child(picker_option(
+            "export-csv-btn",
+            &icons::SAVE,
+            "Export this scan as CSV...",
             |s: &mut State, tx: &mut Tx| {
+                s.picker_open = false;
                 let mut opts = FileDialogOptions::new().filter("CSV files", &["csv"]);
                 opts.title = "Export Scan to CSV".into();
                 opts.confirm_label = Some("Export".into());
@@ -725,79 +693,114 @@ fn header(s: &State) -> El {
                     }
                 });
             },
-        );
-        let updates = icon_button(
-            "check-updates-btn",
-            &icons::UPDATE,
-            update_label(s),
-            s.update_dialog_open || update_label(s) != "Updates",
-        )
-        .on_press(|s: &mut State| s.open_update_dialog());
-        r = r
-            .child(
-                text(meta)
-                    .font(body_style())
-                    .color(DIM)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            )
-            .child(search)
-            .child(map)
-            .child(types)
-            .child(export_csv)
-            .child(updates);
-    } else {
-        r = r
-            .child(
-                text(APP_TAGLINE)
-                    .font(small_style())
-                    .color(DIM)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            )
-            .child(
-                icon_button(
-                    "check-updates-btn",
-                    &icons::UPDATE,
-                    update_label(s),
-                    s.update_dialog_open || update_label(s) != "Updates",
-                )
+        ));
+    }
+    list
+}
+
+fn start_screen(s: &State) -> El {
+    let mut root = col()
+        .key("start-screen")
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .child(header(s))
+        .child(divider())
+        .child(start_center(s));
+    if s.picker_open {
+        root = root.child(scan_dropdown(s));
+    }
+    root
+}
+
+fn header(s: &State) -> El {
+    let bar = row()
+        .key("header")
+        .w_full()
+        .h(HEADER_H)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .fill(PANEL);
+    let mut r = scan_controls(s, bar).child(el().grow(1.0));
+    if matches!(s.update_status, UpdateStatus::Available { .. }) {
+        r = r.child(
+            icon_button("check-updates-btn", &icons::UPDATE, "Update", true)
                 .on_press(|s: &mut State| s.open_update_dialog()),
-            );
+        );
+    }
+    if s.tree.is_some() {
+        let files = s.view_mode == ViewMode::Files;
+        let search_w = (s.win_w * 0.16).clamp(110.0, 230.0);
+        let search = text_input(&s.search, type_::BODY)
+            .key("search")
+            .label(if files {
+                "Filter files by name or path"
+            } else {
+                "Search this scan"
+            })
+            .placeholder(if files { "Filter" } else { "Search" }, DIM2)
+            .color(TEXT)
+            .align_y(Align::Center)
+            .w(search_w)
+            .h(28.0)
+            .pl(28.0)
+            .pr(8.0)
+            .radius(4.0)
+            .fill(PANEL2)
+            .border(1.0, BORDER)
+            .focus_border(ACCENT)
+            .on_edit(|s: &mut State| &mut s.search)
+            .on_submit(|s: &mut State, _tx: &mut Tx| s.search_submit());
+        r =
+            r.child(view_tabs(s))
+                .child(
+                    el().w(search_w)
+                        .h(28.0)
+                        .child(search)
+                        .child(icon(&icons::SEARCH, 14.0).color(DIM2).absolute(8.0, 7.0)),
+                )
+                .child(
+                    row()
+                        .gap(2.0)
+                        .items_center()
+                        .child(
+                            tool_button("map-btn", &icons::MAP, "Map", s.show_map).on_press(
+                                |s: &mut State| {
+                                    let show = !s.show_map;
+                                    s.change_settings(|v| v.show_map = show);
+                                    s.set_show_map(show);
+                                },
+                            ),
+                        )
+                        .child(
+                            tool_button("types-btn", &icons::PIE, "File types", s.show_types)
+                                .on_press(|s: &mut State| {
+                                    let show = !s.show_types;
+                                    s.change_settings(|v| v.show_types = show);
+                                    s.show_types = show;
+                                }),
+                        ),
+                );
     }
     r.child(
-        dialogs::header_icon(
+        tool_button(
             "settings-btn",
             &icons::SETTINGS,
             "Settings",
             s.settings_open,
         )
-        .on_press(|s: &mut State| s.open_settings()),
+        .on_press(|s: &mut State| s.open_settings(SettingsTab::General)),
     )
-    .child(
-        dialogs::header_icon("about-btn", &icons::INFO, "About Saffron", s.about_open)
-            .on_press(|s: &mut State| s.open_about()),
-    )
-}
-
-fn update_label(s: &State) -> &'static str {
-    match s.update_status {
-        UpdateStatus::Available { .. } => "Update",
-        _ => "Updates",
-    }
 }
 
 fn crumbs(s: &State) -> El {
     let mut r = row()
         .key("crumbs")
-        .w_full()
-        .h(CRUMBS_H)
-        .px(12.0)
-        .gap(2.0)
+        .h_full()
         .items_center()
-        .fill(PANEL)
+        .shrink()
+        .min_w(0.0)
         .clip_soft(0.0);
     let Some(tree) = &s.tree else {
         return r;
@@ -805,7 +808,7 @@ fn crumbs(s: &State) -> El {
     let chain = tree.path_nodes(s.cur_folder);
     for (i, id) in chain.iter().enumerate() {
         if i > 0 {
-            r = r.child(icon(&icons::CHEVRON_RIGHT, 11.0).color(DIM2));
+            r = r.child(icon(&icons::CHEVRON_RIGHT, 9.0).color(DIM2));
         }
         let name = tree.node(*id).name.to_string();
         let active = *id == s.cur_folder;
@@ -813,9 +816,9 @@ fn crumbs(s: &State) -> El {
         r = r.child(
             text(name)
                 .key(format!("crumb-{}", id_c))
-                .font(if active { bold_style() } else { body_style() })
+                .font(small_style())
                 .color(if active { TEXT } else { DIM })
-                .px(6.0)
+                .px(5.0)
                 .py(2.0)
                 .radius(3.0)
                 .hover_fill(HOVER)
@@ -842,7 +845,7 @@ fn sort_header_cell(
     } else {
         content = content.grow(1.0).shrink().px(8.0);
     }
-    content = content.child(text(label).font(small_bold()).color(color));
+    content = content.child(text(label).font(small_style()).color(color));
     if active {
         let arrow = if s.sort_desc {
             &icons::CHEVRON_DOWN
@@ -856,88 +859,48 @@ fn sort_header_cell(
         .on_press(move |s: &mut State| s.set_sort(key))
 }
 
+/// Folders or a flat list of files.
 fn view_tabs(s: &State) -> El {
-    let tab = |key: &str, label: &str, active: bool, mode: ViewMode| -> El {
-        el().key(key)
+    let tab = |key: &str, ic: &'static Icon, label: &str, mode: ViewMode| -> El {
+        let on = s.view_mode == mode;
+        row()
+            .key(key)
             .role("button")
             .h(24.0)
-            .px(11.0)
-            .center()
+            .px(9.0)
+            .gap(5.0)
+            .items_center()
             .radius(3.0)
-            .fill(if active { PANEL3 } else { PANEL2 })
-            .border(1.0, if active { rgb(0x8c8c95) } else { BORDER })
-            .hover_fill(if active { rgb(0x4a4a54) } else { rgb(0x41414b) })
+            .fill(if on { PANEL3 } else { PANEL2 })
+            .hover_fill(rgb(0x41414b))
+            .child(icon(ic, 14.0).color(if on { TEXT } else { DIM }))
             .child(
                 text(label)
-                    .font(if active { small_bold() } else { small_style() })
-                    .color(if active { Color::WHITE } else { DIM }),
+                    .font(small_style())
+                    .color(if on { TEXT } else { DIM }),
             )
             .on_press(move |s: &mut State| s.set_view_mode(mode))
     };
-    let summary = match &s.tree {
-        Some(tree) => {
-            let root = tree.node(tree.root);
-            let bytes = if s.basis == Basis::Allocated {
-                root.allocated
-            } else {
-                root.size
-            };
-            if s.view_mode == ViewMode::Files {
-                if s.file_collecting && s.file_ready {
-                    "updating the list…".to_string()
-                } else if s.file_ready && !s.file_filter.is_empty() {
-                    format!(
-                        "{} of {} files · {}",
-                        fmt_thousands(s.file_rows.len() as u64),
-                        fmt_thousands(root.files),
-                        fmt_bytes(bytes)
-                    )
-                } else if s.file_collecting && !s.file_ready {
-                    "collecting files…".to_string()
-                } else {
-                    format!("{} files · {}", fmt_thousands(root.files), fmt_bytes(bytes))
-                }
-            } else {
-                format!(
-                    "{} files · {} folders · {}",
-                    fmt_thousands(root.files),
-                    fmt_thousands(root.dirs),
-                    fmt_bytes(bytes)
-                )
-            }
-        }
-        None => String::new(),
-    };
     row()
         .key("view-tabs")
-        .w_full()
         .h(28.0)
-        .px(8.0)
-        .gap(6.0)
+        .px(2.0)
+        .gap(2.0)
         .items_center()
+        .radius(4.0)
         .fill(PANEL2)
         .child(tab(
             "view-tree-tab",
-            "Tree View",
-            s.view_mode == ViewMode::Tree,
+            &icons::VIEW_TREE,
+            "Folders",
             ViewMode::Tree,
         ))
         .child(tab(
             "view-files-tab",
-            "File View",
-            s.view_mode == ViewMode::Files,
+            &icons::VIEW_FILES,
+            "Files",
             ViewMode::Files,
         ))
-        .child(el().w(1.0).h(15.0).ml(4.0).fill(DIVIDER))
-        .child(
-            text(summary)
-                .font(small_style())
-                .color(DIM)
-                .ml(4.0)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        )
 }
 
 fn tree_pane(s: &State) -> El {
@@ -950,8 +913,6 @@ fn tree_pane(s: &State) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .fill(PANEL)
-            .child(view_tabs(s))
-            .child(el().w_full().h(1.0).fill(DIVIDER))
             .child(file_list(s));
     }
 
@@ -989,43 +950,44 @@ fn tree_pane(s: &State) -> El {
             Some(COL_ALLOC),
             "Allocated",
         ))
-        .child(sort_header_cell(
+        .child(fit(
             s,
-            "sort-items",
-            SortKey::Items,
-            Some(COL_ITEMS),
-            "Items",
+            Column::Files,
+            sort_header_cell(s, "sort-files", SortKey::Files, Some(COL_FILES), "Files"),
         ))
-        .child(sort_header_cell(
+        .child(fit(
             s,
-            "sort-files",
-            SortKey::Files,
-            Some(COL_FILES),
-            "Files",
+            Column::Folders,
+            sort_header_cell(
+                s,
+                "sort-folders",
+                SortKey::Folders,
+                Some(COL_FOLDERS),
+                "Folders",
+            ),
         ))
-        .child(sort_header_cell(
+        .child(fit(
             s,
-            "sort-folders",
-            SortKey::Folders,
-            Some(COL_FOLDERS),
-            "Folders",
+            Column::Modified,
+            sort_header_cell(
+                s,
+                "sort-modified",
+                SortKey::Modified,
+                Some(COL_MODIFIED),
+                "Modified",
+            ),
         ))
-        .child(sort_header_cell(
+        .child(fit(
             s,
-            "sort-modified",
-            SortKey::Modified,
-            Some(COL_MODIFIED),
-            "Modified",
-        ))
-        .child(
+            Column::Attr,
             row()
                 .w(COL_ATTR)
                 .h_full()
                 .items_center()
                 .justify_end()
                 .px(6.0)
-                .child(text("Attr").font(small_bold()).color(DIM)),
-        );
+                .child(text("Attr").font(small_style()).color(DIM)),
+        ));
 
     let rows = col()
         .key("tree-rows")
@@ -1054,8 +1016,6 @@ fn tree_pane(s: &State) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(PANEL)
-        .child(view_tabs(s))
-        .child(el().w_full().h(1.0).fill(DIVIDER))
         .child(head)
         .child(el().w_full().h(1.0).fill(DIVIDER))
         .child(viewport)
@@ -1081,7 +1041,7 @@ fn file_sort_header_cell(
     } else {
         content.px(8.0)
     };
-    content = content.child(text(label).font(small_bold()).color(color));
+    content = content.child(text(label).font(small_style()).color(color));
     if active {
         let arrow = if s.file_sort_desc {
             &icons::CHEVRON_DOWN
@@ -1106,7 +1066,7 @@ fn file_head(s: &State) -> El {
             s,
             "fsort-name",
             FileSort::Name,
-            FILE_NAME_W,
+            file_name_w(s),
             "Name",
             false,
         ))
@@ -1118,16 +1078,18 @@ fn file_head(s: &State) -> El {
                 .h_full()
                 .items_center()
                 .px(6.0)
-                .child(text("Folder").font(small_bold()).color(DIM)),
+                .child(text("Folder").font(small_style()).color(DIM)),
         )
-        .child(
+        .child(fit(
+            s,
+            Column::FileExt,
             row()
                 .w(FILE_EXT_W)
                 .h_full()
                 .items_center()
                 .px(6.0)
-                .child(text("Ext").font(small_bold()).color(DIM)),
-        )
+                .child(text("Ext").font(small_style()).color(DIM)),
+        ))
         .child(file_sort_header_cell(
             s,
             "fsort-size",
@@ -1144,32 +1106,40 @@ fn file_head(s: &State) -> El {
             "Allocated",
             true,
         ))
-        .child(
+        .child(fit(
+            s,
+            Column::FileShare,
             row()
                 .w(FILE_PCT_W)
                 .h_full()
                 .items_center()
                 .justify_end()
                 .px(6.0)
-                .child(text("% of Scan").font(small_bold()).color(DIM)),
-        )
-        .child(file_sort_header_cell(
-            s,
-            "fsort-modified",
-            FileSort::Modified,
-            COL_MODIFIED,
-            "Modified",
-            true,
+                .child(text("% of Scan").font(small_style()).color(DIM)),
         ))
-        .child(
+        .child(fit(
+            s,
+            Column::FileModified,
+            file_sort_header_cell(
+                s,
+                "fsort-modified",
+                FileSort::Modified,
+                COL_MODIFIED,
+                "Modified",
+                true,
+            ),
+        ))
+        .child(fit(
+            s,
+            Column::FileAttr,
             row()
                 .w(COL_ATTR)
                 .h_full()
                 .items_center()
                 .justify_end()
                 .px(6.0)
-                .child(text("Attr").font(small_bold()).color(DIM)),
-        )
+                .child(text("Attr").font(small_style()).color(DIM)),
+        ))
 }
 
 fn file_list(s: &State) -> El {
@@ -1270,7 +1240,6 @@ fn file_row(s: &State, i: usize) -> El {
     } else {
         String::new()
     };
-    let attr = if hidden { "AH" } else { "A" };
 
     let icon_el = icon(icons::file_icon(node.name.as_ref()), 16.0);
     let icon_opacity = if deleted {
@@ -1300,7 +1269,7 @@ fn file_row(s: &State, i: usize) -> El {
         );
     }
     let name_cell = row()
-        .w(FILE_NAME_W)
+        .w(file_name_w(s))
         .h_full()
         .items_center()
         .shrink()
@@ -1350,20 +1319,33 @@ fn file_row(s: &State, i: usize) -> El {
         });
     selectable(shell, id, false)
         .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
-            s.open_context_menu(id, p.x, p.y)
+            s.context_press(id, false, p.x, p.y)
         })
         .child(name_cell)
         .child(folder_cell)
-        .child(ext_cell)
+        .child(fit(s, Column::FileExt, ext_cell))
         .child(num_cell(COL_SIZE, fmt_bytes(node.size), primary))
         .child(num_cell(COL_ALLOC, fmt_bytes(node.allocated), secondary))
-        .child(pct_cell)
-        .child(num_cell(
-            COL_MODIFIED,
-            fmt_modified(node.modified),
-            secondary,
+        .child(fit(s, Column::FileShare, pct_cell))
+        .child(fit(
+            s,
+            Column::FileModified,
+            num_cell(COL_MODIFIED, fmt_modified(node.modified), secondary),
         ))
-        .child(num_cell(COL_ATTR, attr.to_string(), secondary))
+        .child(fit(
+            s,
+            Column::FileAttr,
+            num_cell(COL_ATTR, attr_text(node.attributes), secondary),
+        ))
+}
+
+/// Read-only, hidden and system. What every folder or file has goes without saying.
+fn attr_text(attributes: u32) -> String {
+    [(1, 'R'), (2, 'H'), (4, 'S')]
+        .into_iter()
+        .filter(|(bit, _)| attributes & bit != 0)
+        .map(|(_, letter)| letter)
+        .collect()
 }
 
 /// Ctrl-click, Shift-click and Ctrl+Shift-click multi-selection.
@@ -1377,6 +1359,51 @@ fn selectable(row: El, id: u32, group: bool) -> El {
     .on_press_with(Mods::CMD | Mods::SHIFT, move |s: &mut State| {
         s.click_select(id, group, true, true)
     })
+}
+
+/// Width of the table, next to the file types.
+fn table_w(s: &State) -> f32 {
+    s.win_w
+        - if s.show_types {
+            s.types_w + SPLITTER_H
+        } else {
+            0.0
+        }
+}
+
+/// Leave a column out when the names would get too little room. The least useful go first.
+fn fit(s: &State, column: Column, cell: El) -> El {
+    let sizes = COL_SIZE + COL_ALLOC;
+    let folders = 220.0 + COL_PCT + sizes + COL_FILES;
+    let files = FILE_NAME_W + 60.0 + sizes;
+    let needs = match column {
+        Column::Files => folders,
+        Column::Modified => folders + COL_MODIFIED,
+        Column::Folders => folders + COL_MODIFIED + COL_FOLDERS,
+        Column::Attr => folders + COL_MODIFIED + COL_FOLDERS + COL_ATTR,
+        Column::FileModified => files + COL_MODIFIED,
+        Column::FileShare => files + COL_MODIFIED + FILE_PCT_W,
+        Column::FileExt => files + COL_MODIFIED + FILE_PCT_W + FILE_EXT_W,
+        Column::FileAttr => files + COL_MODIFIED + FILE_PCT_W + FILE_EXT_W + COL_ATTR,
+    };
+    if table_w(s) >= needs { cell } else { el() }
+}
+
+/// Name column of the file list; the folder gets the rest.
+fn file_name_w(s: &State) -> f32 {
+    (table_w(s) - COL_SIZE - COL_ALLOC - 60.0).clamp(120.0, FILE_NAME_W)
+}
+
+#[derive(Clone, Copy)]
+enum Column {
+    Files,
+    Modified,
+    Folders,
+    Attr,
+    FileModified,
+    FileShare,
+    FileExt,
+    FileAttr,
 }
 
 fn num_cell(width: f32, value: String, color: Color) -> El {
@@ -1633,11 +1660,6 @@ fn tree_row(s: &State, r: Row) -> El {
         String::new()
     };
     let blank = String::new();
-    let items = match r.kind {
-        RowKind::File => blank.clone(),
-        RowKind::FilesGroup => fmt_compact(loose.files),
-        RowKind::Dir => fmt_compact(node.files + node.dirs + u64::from(node.is_dir)),
-    };
     let files = match r.kind {
         RowKind::File => blank.clone(),
         RowKind::FilesGroup => fmt_compact(loose.files),
@@ -1664,21 +1686,8 @@ fn tree_row(s: &State, r: Row) -> El {
         node.modified
     };
     let attr = match r.kind {
-        RowKind::File => {
-            if hidden {
-                "AH"
-            } else {
-                "A"
-            }
-        }
-        RowKind::Dir => {
-            if hidden {
-                "DH"
-            } else {
-                "D"
-            }
-        }
-        RowKind::FilesGroup => "",
+        RowKind::FilesGroup => String::new(),
+        _ => attr_text(node.attributes),
     };
 
     let primary = if selected {
@@ -1707,7 +1716,7 @@ fn tree_row(s: &State, r: Row) -> El {
                     }
                 })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
-                    s.open_context_menu(id, p.x, p.y)
+                    s.context_press(id, false, p.x, p.y)
                 })
         }
         RowKind::File => {
@@ -1720,7 +1729,7 @@ fn tree_row(s: &State, r: Row) -> El {
                     }
                 })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
-                    s.open_context_menu(id, p.x, p.y)
+                    s.context_press(id, false, p.x, p.y)
                 })
         }
         RowKind::FilesGroup => {
@@ -1733,7 +1742,7 @@ fn tree_row(s: &State, r: Row) -> El {
                     }
                 })
                 .on_secondary_press(move |s: &mut State, p: PointerPress, _tx: &mut Tx| {
-                    s.open_group_menu(id, p.x, p.y)
+                    s.context_press(id, true, p.x, p.y)
                 })
         }
     };
@@ -1742,15 +1751,18 @@ fn tree_row(s: &State, r: Row) -> El {
         .child(pct_cell(share, pct, selected))
         .child(num_cell(COL_SIZE, fmt_bytes(display_size), primary))
         .child(num_cell(COL_ALLOC, fmt_bytes(display_alloc), secondary))
-        .child(num_cell(COL_ITEMS, items, secondary))
-        .child(num_cell(COL_FILES, files, secondary))
-        .child(num_cell(COL_FOLDERS, folders, secondary))
-        .child(num_cell(
-            COL_MODIFIED,
-            fmt_modified(display_modified),
-            secondary,
+        .child(fit(s, Column::Files, num_cell(COL_FILES, files, secondary)))
+        .child(fit(
+            s,
+            Column::Folders,
+            num_cell(COL_FOLDERS, folders, secondary),
         ))
-        .child(num_cell(COL_ATTR, attr.to_string(), secondary))
+        .child(fit(
+            s,
+            Column::Modified,
+            num_cell(COL_MODIFIED, fmt_modified(display_modified), secondary),
+        ))
+        .child(fit(s, Column::Attr, num_cell(COL_ATTR, attr, secondary)))
 }
 
 fn splitter(s: &State) -> El {
@@ -1839,7 +1851,7 @@ fn map_element(s: &State) -> El {
                 s.reveal_node(node, tx);
             }
         })
-        .on_secondary_press_local(|s: &mut State, p: PointerEvent, _tx: &mut Tx| {
+        .on_secondary_press_local(|s: &mut State, p: PointerEvent, tx: &mut Tx| {
             if !s.map_layout_matches() {
                 return;
             }
@@ -1847,6 +1859,9 @@ fn map_element(s: &State) -> El {
                 && let Some(node) = s.tiles.get(i).map(|t| t.node)
             {
                 let wp = p.window();
+                if !s.multi.as_ref().is_some_and(|m| m.contains(&node)) {
+                    s.reveal_node(node, tx);
+                }
                 s.open_context_menu(node, wp.x, wp.y);
             }
         });
@@ -1998,40 +2013,17 @@ fn map_tooltip(s: &State) -> Option<El> {
 }
 
 fn types_panel(s: &State, width: f32) -> El {
-    let folder_name = s
-        .tree
-        .as_ref()
-        .map(|t| t.node(s.cur_folder).name.to_string())
-        .unwrap_or_default();
-    let header = row()
-        .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(6.0)
-        .items_center()
-        .fill(PANEL2)
-        .child(icon(&icons::TYPE_LIST, 14.0).color(DIM))
-        .child(text("Extensions").font(bold_style()).color(TEXT))
-        .child(
-            text(folder_name)
-                .font(small_style())
-                .color(DIM)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
-        );
     let list_head = row()
         .key("ext-head")
         .w_full()
-        .h(24.0)
+        .h(27.0)
         .px(6.0)
         .gap(5.0)
         .items_center()
         .fill(PANEL2)
-        .child(el().w(16.0))
         .child(
-            text("Extension")
-                .font(small_bold())
+            text("File type")
+                .font(small_style())
                 .color(DIM)
                 .grow(1.0)
                 .shrink()
@@ -2041,25 +2033,25 @@ fn types_panel(s: &State, width: f32) -> El {
             row()
                 .w(36.0)
                 .justify_end()
-                .child(text("%").font(small_bold()).color(DIM)),
+                .child(text("%").font(small_style()).color(DIM)),
         )
         .child(
             row()
                 .w(54.0)
                 .justify_end()
-                .child(text("Size").font(small_bold()).color(DIM)),
+                .child(text("Size").font(small_style()).color(DIM)),
         )
         .child(
             row()
                 .w(62.0)
                 .justify_end()
-                .child(text("Allocated").font(small_bold()).color(DIM)),
+                .child(text("Allocated").font(small_style()).color(DIM)),
         )
         .child(
             row()
                 .w(40.0)
                 .justify_end()
-                .child(text("Files").font(small_bold()).color(DIM)),
+                .child(text("Files").font(small_style()).color(DIM)),
         );
     let body: El = if s.extensions.is_empty() {
         let msg = if s.ext_pending == Some(s.cur_folder) {
@@ -2102,8 +2094,6 @@ fn types_panel(s: &State, width: f32) -> El {
         .h_full()
         .min_h(0.0)
         .fill(PANEL)
-        .child(header)
-        .child(el().w_full().h(1.0).fill(DIVIDER))
         .child(list_head)
         .child(divider())
         .child(body)
@@ -2120,6 +2110,7 @@ fn ext_row(s: &State, i: usize) -> El {
         .unwrap_or(1)
         .max(1);
     let pct = e.size as f64 * 100.0 / total as f64;
+    let [r, g, b] = treemap::file_rgb(&e.extension);
     let label = if e.extension.is_empty() {
         "(none)".to_string()
     } else {
@@ -2132,7 +2123,14 @@ fn ext_row(s: &State, i: usize) -> El {
         .px(6.0)
         .gap(5.0)
         .hover_fill(HOVER)
-        .child(icon(icons::ext_icon(&e.extension), 16.0))
+        // The colour these files have on the map.
+        .child(
+            row().w(16.0).justify_center().child(
+                el().size(10.0, 10.0)
+                    .radius(2.0)
+                    .fill(rgb(u32::from_be_bytes([0, r, g, b]))),
+            ),
+        )
         .child(
             text(label)
                 .font(body_style())
@@ -2178,111 +2176,67 @@ fn ext_row(s: &State, i: usize) -> El {
         )
 }
 
+/// Where the selection is, what just happened, and the task button.
 fn footer(s: &State) -> El {
-    let path = s
-        .tree
-        .as_ref()
-        .map(|t| t.path(s.cur_folder))
-        .unwrap_or_default();
-    let info = s
-        .tree
-        .as_ref()
-        .map(|t| {
-            let n = t.node(s.cur_folder);
-            let mut text = format!(
-                "{} files · {} folders · {}",
-                fmt_compact(n.files),
-                fmt_compact(n.dirs),
-                fmt_bytes(n.size)
-            );
-            if let Some(multi) = &s.multi {
-                let (size, allocated) =
-                    s.selection_roots()
-                        .iter()
-                        .fold((0u64, 0u64), |(size, allocated), &id| {
-                            let n = t.node(id);
-                            (size + n.size, allocated + n.allocated)
-                        });
-                text.push_str(&format!(
-                    "   |   {} selected — {} ({} allocated)",
-                    fmt_thousands(multi.len() as u64),
-                    fmt_bytes(size),
-                    fmt_bytes(allocated)
-                ));
-            } else if s.selected != s.cur_folder {
-                let sel = t.node(s.selected);
-                text.push_str(&format!(
-                    "   |   {} — {} ({} allocated)",
-                    sel.name,
-                    fmt_bytes(sel.size),
-                    fmt_bytes(sel.allocated)
-                ));
-            }
-            text
-        })
-        .unwrap_or_default();
-    let info = match &s.toast {
-        Some((msg, _)) => msg.clone(),
-        None => info,
-    };
-
-    let mut right = row().gap(4.0).items_center();
-    if s.show_map {
-        right = map_controls(s, right);
-    }
-    right = right.child(dialogs::tasks_button(s, "tasks-btn"));
-
     row()
         .key("footer")
         .w_full()
         .h(FOOTER_H)
-        .px(12.0)
-        .gap(10.0)
+        .pl(6.0)
+        .pr(10.0)
+        .gap(12.0)
         .items_center()
         .fill(PANEL)
+        .child(crumbs(s))
+        .child(el().grow(1.0))
         .child(
-            text(path)
-                .font(body_style())
-                .color(TEXT)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            text(info)
+            text(status_text(s))
+                .key("status")
                 .font(small_style())
                 .color(DIM)
                 .shrink()
                 .truncate(),
         )
-        .child(el().grow(1.0))
-        .child(right)
+        .child(dialogs::tasks_button(s, "tasks-btn"))
 }
 
-fn map_controls(s: &State, mut right: El) -> El {
-    right = right.child(text("Size").font(small_style()).color(DIM));
-    right = right.child(
-        seg_button("basis-logical", "Logical", s.basis == Basis::Logical)
-            .on_press(|s: &mut State| s.set_basis(Basis::Logical)),
-    );
-    right = right.child(
-        seg_button("basis-allocated", "Allocated", s.basis == Basis::Allocated)
-            .on_press(|s: &mut State| s.set_basis(Basis::Allocated)),
-    );
-    right = right.child(el().w(10.0));
-    right = right.child(text("Map depth").font(small_style()).color(DIM));
-    for d in [
-        DepthMode::One,
-        DepthMode::Two,
-        DepthMode::Three,
-        DepthMode::Four,
-        DepthMode::All,
-    ] {
-        right = right.child(
-            seg_button(d.key(), d.label(), s.depth == d)
-                .on_press(move |s: &mut State| s.set_depth(d)),
+fn status_text(s: &State) -> String {
+    if let Some((message, _)) = &s.toast {
+        return message.clone();
+    }
+    let Some(tree) = &s.tree else {
+        return String::new();
+    };
+    if let Some(multi) = &s.multi {
+        let (mut size, mut allocated) = (0u64, 0u64);
+        for id in s.selection_roots() {
+            size += tree.node(id).size;
+            allocated += tree.node(id).allocated;
+        }
+        return format!(
+            "{} selected  ·  {} ({} allocated)",
+            fmt_thousands(multi.len() as u64),
+            fmt_bytes(size),
+            fmt_bytes(allocated)
         );
     }
-    right.child(el().w(6.0))
+    if s.view_mode == ViewMode::Files {
+        if s.file_collecting {
+            return if s.file_ready {
+                "Updating the list…".into()
+            } else {
+                String::new()
+            };
+        }
+        if !s.file_filter.is_empty() {
+            return format!(
+                "{} of {} files",
+                fmt_thousands(s.file_rows.len() as u64),
+                fmt_thousands(tree.node(tree.root).files)
+            );
+        }
+    }
+    String::new()
 }
 
 fn search_popup(s: &State) -> Option<El> {
@@ -2461,8 +2415,11 @@ fn context_menu(s: &State) -> Option<El> {
     // 8 items (28 px) + 3 separators (9 px) + panel padding (8 px) = 259 px; a files group
     // drops Cut, Copy, Delete and one separator.
     let can_compress = CAN_COMPRESS && !menu.group && !s.tree_imported;
+    let can_uncompress = can_compress && s.compress_blocker().is_none() && s.can_uncompress();
     let w = 226.0;
-    let h = if menu.group { 166.0 } else { 260.0 } + if can_compress { 28.0 } else { 0.0 };
+    let h = if menu.group { 166.0 } else { 260.0 }
+        + if can_compress { 28.0 } else { 0.0 }
+        + if can_uncompress { 28.0 } else { 0.0 };
     let x = menu.x.min((s.win_w - w - 6.0).max(4.0)).max(4.0);
     let y = menu.y.min((s.win_h - h - 6.0).max(4.0)).max(4.0);
 
@@ -2536,26 +2493,26 @@ fn context_menu(s: &State) -> Option<El> {
         ))
         .child(context_sep());
     if can_compress {
-        panel = panel.child(match s.compress_blocker() {
-            None => context_menu_row(
-                "ctx-compress",
-                &icons::COMPRESS,
-                "Compress…",
-                move |s, _tx| s.open_compress(id),
-            ),
-            // The reason is one click away instead of a dead entry.
-            Some(_) => context_menu_row(
-                "ctx-compress",
-                &icons::COMPRESS,
-                if cfg!(windows) {
-                    "Compress… (needs NTFS)"
-                } else {
-                    "Compress… (needs btrfs)"
-                },
-                move |s, _tx| s.open_compress(id),
-            )
-            .opacity(0.5),
+        let entry = context_menu_row(
+            "ctx-compress",
+            &icons::COMPRESS,
+            "Compress",
+            move |s, _tx| s.compress_node(id, false),
+        );
+        // Pressing it still says why this drive can't.
+        panel = panel.child(if s.compress_blocker().is_some() {
+            entry.opacity(0.5)
+        } else {
+            entry
         });
+    }
+    if can_uncompress {
+        panel = panel.child(context_menu_row(
+            "ctx-uncompress",
+            &icons::EXPAND,
+            "Uncompress",
+            move |s, _tx| s.compress_node(id, true),
+        ));
     }
     panel = panel.child(context_menu_row(
         "ctx-properties",
@@ -3032,7 +2989,7 @@ fn update_dialog(s: &State) -> Option<El> {
                 )
                 .child(
                     text(format!(
-                        "You are running {current}. Saffron can download the new version, install it and restart."
+                        "You are running {current}. Saffron restarts after updating."
                     ))
                     .font(body_style())
                     .color(TEXT),

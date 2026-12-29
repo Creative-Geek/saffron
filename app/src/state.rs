@@ -25,7 +25,7 @@ use crate::settings::Settings;
 use crate::update::{self, ReleaseInfo, UpdateStatus};
 use crate::util::*;
 
-pub use ops::{CAN_COMPRESS, CompressDialog};
+pub use ops::{CAN_COMPRESS, FLY_SECS, Flight, GLOW_SECS, SettingsTab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Basis {
@@ -185,6 +185,8 @@ impl ScanSource {
 /// this far down the window anyway.
 const ANIM_MAX_ROWS: usize = 48;
 pub const ANIM_SECS: f64 = 0.18;
+/// How long the pointer rests on a button before its name appears.
+pub const TIP_SECS: f64 = 0.35;
 
 /// A folder or files group unfolding (rows grow in) or folding (ghost rows shrink away).
 pub struct RowAnim {
@@ -434,8 +436,14 @@ pub struct State {
     // tasks
     pub jobs: Jobs,
     pub tasks_open: bool,
-    pub compress_dialog: Option<CompressDialog>,
-    compress_support: Option<Result<saffron_engine::compress::Backend, String>>,
+    pub flight: Option<Flight>,
+    /// The button under the pointer that explains itself, and since when.
+    pub tip: Option<(&'static str, &'static str, Option<f64>)>,
+    pub tip_shown: bool,
+    pub settings_tab: SettingsTab,
+    /// The exclusion list is unfolded.
+    pub excludes_open: bool,
+    pub(crate) compress_support: Option<Result<saffron_engine::compress::Backend, String>>,
     support_task: Option<Task<Result<saffron_engine::compress::Backend, String>>>,
     /// Searches for entries that a partly finished delete did remove, by scan.
     gone_tasks: Vec<(u64, Task<Vec<u32>>)>,
@@ -454,7 +462,6 @@ pub struct State {
     pub settings_file: Option<PathBuf>,
     pub settings_open: bool,
     pub excludes_edit: TextEdit,
-    pub about_open: bool,
 }
 
 impl State {
@@ -536,7 +543,7 @@ impl State {
             basis: Basis::Allocated,
             win_w: WIN_W,
             win_h: WIN_H,
-            main_h: WIN_H - HEADER_H - SCAN_BAR_H - CRUMBS_H - FOOTER_H - 4.0,
+            main_h: WIN_H - HEADER_H - FOOTER_H - 2.0,
             split_frac: 0.45,
             split_start: 0.45,
             dragging_split: false,
@@ -583,7 +590,11 @@ impl State {
             update_quiet: false,
             jobs: Jobs::default(),
             tasks_open: false,
-            compress_dialog: None,
+            flight: None,
+            tip: None,
+            tip_shown: false,
+            settings_tab: SettingsTab::General,
+            excludes_open: false,
             compress_support: None,
             support_task: None,
             gone_tasks: Vec::new(),
@@ -595,7 +606,6 @@ impl State {
             settings_file: None,
             settings_open: false,
             excludes_edit: TextEdit::new(""),
-            about_open: false,
         }
     }
 
@@ -640,8 +650,6 @@ impl State {
         self.update_dialog_open = true;
         self.update_quiet = false;
         self.confirm_delete = None;
-        self.compress_dialog = None;
-        self.about_open = false;
         self.close_settings();
         self.picker_open = false;
         self.context_menu = None;
@@ -947,7 +955,6 @@ impl State {
         self.export_rx = None;
         self.start_source = None;
         self.progress = None;
-        self.compress_dialog = None;
         if let Some(tree) = self.tree.take() {
             drop_later(tree);
         }
@@ -1098,7 +1105,6 @@ impl State {
         self.scanning = true;
         self.gone_while_scanning.clear();
         self.confirm_delete = None;
-        self.compress_dialog = None;
         self.context_menu = None;
         self.scan_error = None;
         self.progress_snapshot = progress.snapshot();
@@ -1148,7 +1154,6 @@ impl State {
         self.anchor = None;
         self.selected_group = false;
         self.generation = self.generation.wrapping_add(1);
-        self.compress_dialog = None;
         // The old map points into the old tree.
         self.clear_map();
         let tree = Arc::new(scan.tree);
@@ -1215,6 +1220,7 @@ impl State {
         self.map_dirty = true;
         self.rebuild_map_if_ready();
         self.check_compress_support();
+        self.toast = Some((self.scan_summary(), self.now + 8.0));
         let gone = std::mem::take(&mut self.gone_while_scanning);
         self.check_gone(gone);
     }
@@ -1238,6 +1244,21 @@ impl State {
         }
         changed |= self.poll_compress();
         changed |= self.poll_jobs();
+
+        if let Some(f) = &mut self.flight {
+            let start = *f.start.get_or_insert(now);
+            if now - start >= FLY_SECS + GLOW_SECS {
+                self.flight = None;
+            }
+            changed = true;
+        }
+        if let Some((_, _, since)) = &mut self.tip {
+            let start = *since.get_or_insert(now);
+            if !self.tip_shown && now - start >= TIP_SECS {
+                self.tip_shown = true;
+                changed = true;
+            }
+        }
 
         if let Some(a) = &mut self.anim {
             let start = *a.started.get_or_insert(now);
@@ -2414,6 +2435,24 @@ impl State {
         self.picker_open = false;
     }
 
+    /// Right-click on a row: select it like a left click does, unless it is part of the current
+    /// selection, and open the menu.
+    pub fn context_press(&mut self, id: u32, group: bool, x: f32, y: f32) {
+        let in_selection = !group && self.multi.as_ref().is_some_and(|m| m.contains(&id));
+        if !in_selection {
+            if self.view_mode == ViewMode::Files {
+                self.select_file_row(id);
+            } else {
+                self.select_entry(id, group);
+            }
+        }
+        if group {
+            self.open_group_menu(id, x, y);
+        } else {
+            self.open_context_menu(id, x, y);
+        }
+    }
+
     /// The menu for a `[N Files]` row. `node` is the containing folder, so the menu leaves out
     /// everything that would act on the folder's whole contents.
     pub fn open_group_menu(&mut self, folder: u32, x: f32, y: f32) {
@@ -2630,7 +2669,6 @@ impl State {
         }
         self.context_menu = None;
         self.properties_node = None;
-        self.compress_dialog = None;
         self.confirm_delete = Some(DeleteConfirm {
             more: Vec::new(),
             node,
@@ -2697,10 +2735,6 @@ impl State {
             self.map_dirty = true;
             self.rebuild_map_if_ready();
         }
-    }
-
-    pub fn toggle_types(&mut self) {
-        self.show_types = !self.show_types;
     }
 
     pub fn map_layout_matches(&self) -> bool {
@@ -2931,31 +2965,21 @@ impl State {
         });
     }
 
-    // ── meta text ───────────────────────────────────────────────────────────────────────
-
-    pub fn meta_text(&self) -> String {
-        let source_label = self.source.label();
+    /// How the scan went, shown for a while after it ends.
+    fn scan_summary(&self) -> String {
         let Some(tree) = &self.tree else {
-            if self.scanning {
-                return format!("scanning {source_label}…");
-            }
-            return source_label;
+            return String::new();
         };
-        let root = tree.node(tree.root);
-        let mut parts = vec![
-            source_label,
-            format!("{} files", fmt_compact(root.files)),
-            format!("{} folders", fmt_compact(root.dirs)),
-            fmt_bytes(root.size),
-            format!("{} allocated", fmt_bytes(root.allocated)),
-            format!(
-                "{} in {:.2} s",
-                self.scan_method,
-                self.scan_elapsed_ms / 1000.0
-            ),
-        ];
+        let mut parts = vec![format!(
+            "{} files in {:.1} s",
+            fmt_thousands(tree.node(tree.root).files),
+            self.scan_elapsed_ms / 1000.0
+        )];
         if self.scan_errors > 0 {
-            parts.push(format!("{} errors", self.scan_errors));
+            parts.push(format!(
+                "{} could not be read",
+                fmt_thousands(self.scan_errors)
+            ));
         }
         parts.join("  ·  ")
     }

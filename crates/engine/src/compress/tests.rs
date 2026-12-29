@@ -180,25 +180,15 @@ fn windows_folders_are_recognised() {
 }
 
 #[test]
-fn estimates_follow_how_compressible_the_data_is() {
+fn samples_tell_text_from_noise() {
     let temp = TempDir::new("estimate");
-    fs::write(temp.path().join("text.txt"), text(3_000_000)).unwrap();
-    fs::write(temp.path().join("noise.bin"), noise(1_000_000)).unwrap();
-    let t = scan_dir(temp.path());
-    let p = plan_all(&t, &PlanOptions::default());
-    let guess = estimate(
-        &p,
-        Codec::Xpress8k,
-        Duration::from_secs(20),
-        &CancelToken::new(),
-    );
-    let guess = guess.unwrap();
-    assert_eq!(guess.bytes, 4_000_000);
-    assert!(
-        (1_500_000..3_000_000).contains(&guess.saving),
-        "{}",
-        guess.saving
-    );
+    let share = |name: &str, data: Vec<u8>| {
+        let path = temp.path().join(name);
+        fs::write(&path, &data).unwrap();
+        estimate::sample_file(&fs::File::open(path).unwrap(), data.len() as u64).unwrap()
+    };
+    assert!(share("text.txt", text(3_000_000)) < 0.6);
+    assert!(share("noise.bin", noise(1_000_000)) > 0.95);
 }
 
 /// Compress and uncompress real files. Needs NTFS on Windows; on Linux it runs when

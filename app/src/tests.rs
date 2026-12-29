@@ -127,7 +127,8 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
         "header",
         "search",
         "types-btn",
-        "export-csv-btn",
+        "map-btn",
+        "settings-btn",
         "tree-head",
         "tree-viewport",
         "treemap",
@@ -136,9 +137,8 @@ fn renders_scan_tree_treemap_extensions_and_interacts() {
         "footer",
         "sort-name",
         "sort-size",
-        "basis-logical",
-        "basis-allocated",
-        "depth-all",
+        "crumbs",
+        "tasks-btn",
     ] {
         assert!(has_key(&rt, k), "missing element key {k}");
     }
@@ -455,7 +455,7 @@ fn virtualized_rows_controls_sort_splitter_and_search_on_large_tree() {
     // Basis toggle rebuilds the cached treemap for allocated sizes.
     let before_tiles = rt.state.tiles.len();
     let before_area: f64 = rt.state.tiles.iter().map(|t| t.rect.w * t.rect.h).sum();
-    rt.click("basis-allocated");
+    rt.update(|s, _| s.set_basis(Basis::Allocated));
     pump(&mut rt, 3);
     assert_eq!(rt.state.basis, Basis::Allocated);
     assert!(rt.state.base.is_some());
@@ -463,12 +463,12 @@ fn virtualized_rows_controls_sort_splitter_and_search_on_large_tree() {
     assert!(rt.state.tiles.len() > 0 && before_tiles > 0 && before_area > 0.0);
 
     // Depth 1 lays out only the root's children (all depth-0 tiles).
-    rt.click("depth-1");
+    rt.update(|s, _| s.set_depth(DepthMode::One));
     pump(&mut rt, 3);
     assert_eq!(rt.state.depth, DepthMode::One);
     assert!(!rt.state.tiles.is_empty());
     assert!(rt.state.tiles.iter().all(|t| t.depth == 0));
-    rt.click("depth-all");
+    rt.update(|s, _| s.set_depth(DepthMode::All));
     pump(&mut rt, 3);
     assert_eq!(rt.state.depth, DepthMode::All);
     assert!(rt.state.tiles.iter().any(|t| t.depth > 0));
@@ -684,7 +684,7 @@ fn error_and_cancelled_initial_scan_show_start_screen_messages() {
     pump(&mut rt, 2);
     assert!(has_key(&rt, "start-screen"));
     assert!(has_key(&rt, "scan-btn"));
-    assert!(has_key(&rt, "scan-select"));
+    assert!(has_key(&rt, "drive-select"));
     assert!(!has_key(&rt, "path-input"));
     assert!(!has_key(&rt, "treemap"));
 
@@ -729,7 +729,6 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
     for k in [
         "start-screen",
         "header",
-        "scan-select",
         "drive-select",
         "scan-btn",
         "scan-info",
@@ -772,13 +771,11 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
     assert!(!rt.state.scanning);
     for k in [
         "header",
-        "scan-select",
         "drive-select",
         "scan-btn",
         "scan-info",
         "search",
         "types-btn",
-        "export-csv-btn",
         "treemap",
         "tree-viewport",
     ] {
@@ -789,6 +786,10 @@ fn start_screen_never_scans_automatically_and_scans_on_click() {
     assert!(!has_key(&rt, "new-scan-btn"));
     assert!(!has_key(&rt, "rescan-btn"));
     assert!(!has_key(&rt, "path-input"));
+    // Saving the scan is in the same menu as opening one, once there is something to save.
+    rt.click("drive-select");
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "export-csv-btn"));
 }
 
 #[test]
@@ -1020,14 +1021,14 @@ fn context_menu_properties_and_side_panel_work() {
         assert!(has_key(&rt, k), "missing context menu item {k}");
     }
 
-    // Clicking outside the menu panel (the backdrop's top-left corner) closes it without
-    // changing selection; clicking the backdrop key's centre could land on the menu panel.
+    // Clicking outside the menu panel (the backdrop's top-left corner) closes it and keeps
+    // what the right-click selected; clicking the backdrop key's centre could land on the menu panel.
     rt.pointer_down(10.0, 10.0);
     rt.pointer_up(10.0, 10.0);
     pump(&mut rt, 2);
     assert!(rt.state.context_menu.is_none());
     assert!(!has_key(&rt, "context-menu"));
-    assert_eq!(rt.state.selected, tree.root);
+    assert_eq!(rt.state.selected, alpha);
 
     // Expand Alpha and its loose-files group so the file row mounts, then right-click it.
     rt.click(&format!("exp-{alpha}"));
@@ -1488,7 +1489,7 @@ fn map_defaults_to_allocated_while_the_tree_keeps_logical_order() {
         label(&rt.state, "sparse"),
         format!("sparse ({})", fmt_bytes(98_304))
     );
-    rt.click("basis-logical");
+    rt.update(|s, _| s.set_basis(Basis::Logical));
     settle_map(&mut rt);
     assert!(area(&rt.state, sparse) > area(&rt.state, dense));
     assert_eq!(
@@ -1918,19 +1919,16 @@ fn check_for_updates_dialog_shows_available_up_to_date_and_error_states() {
     let mut rt = runtime(state);
     settle_map(&mut rt);
 
-    // The header exposes Check for Updates on both the start screen and results.
-    assert!(has_key(&rt, "check-updates-btn"));
-    let idle = State::new_idle(true);
-    let mut start_rt = runtime(idle);
-    start_rt.frame(DT);
-    assert!(has_key(&start_rt, "check-updates-btn"));
-
+    // The toolbar offers an update only when there is one; the question is in About.
+    assert!(!has_key(&rt, "check-updates-btn"));
     // Available update state: dialog with release-page action and close controls.
     rt.state.update_status = crate::update::UpdateStatus::Available {
         latest: "v1.1.0".into(),
         url: "https://github.com/Creative-Geek/saffron/releases/tag/v1.1.0".into(),
         name: "Saffron v1.1.0".into(),
     };
+    pump(&mut rt, 1);
+    rt.update(|_, _| {});
     rt.click("check-updates-btn");
     pump(&mut rt, 2);
     assert!(rt.state.update_dialog_open);
@@ -1959,7 +1957,10 @@ fn check_for_updates_dialog_shows_available_up_to_date_and_error_states() {
         }))
     });
     pump(&mut rt, 1);
-    rt.click("check-updates-btn");
+    assert!(!has_key(&rt, "check-updates-btn"));
+    click(&mut rt, "settings-btn");
+    click(&mut rt, "tab-about");
+    click(&mut rt, "about-updates");
     pump(&mut rt, 2);
     assert!(matches!(
         rt.state.update_status,
@@ -2064,14 +2065,7 @@ fn release_perf_on_usr() {
 
     // Typical non-hover interaction frames: sort click and selection.
     let mut click_times = Vec::new();
-    for k in [
-        "sort-name",
-        "sort-size",
-        "basis-allocated",
-        "basis-logical",
-        "depth-1",
-        "depth-all",
-    ] {
+    for k in ["sort-name", "sort-size", "types-btn", "map-btn", "map-btn"] {
         let t0 = Instant::now();
         rt.click(k);
         rt.frame(DT);
@@ -2417,10 +2411,13 @@ fn huge_tree_never_blocks_the_window() {
     time("sizes after compressing 1M files", &mut s, &mut |s| {
         s.new_sizes_for_test(updates.take().unwrap())
     });
-    time("compress whole scan dialog", &mut s, &mut |s| {
-        s.open_compress(0);
-        s.fake_compress_backend();
+    s.headless_sync = false;
+    time("start compressing the whole scan", &mut s, &mut |s| {
+        s.compress_support = None;
+        s.compress_node(0, false)
     });
+    assert_eq!(s.jobs.list.len(), 1);
+    s.jobs.list[0].stop();
     assert!(worst < 400.0, "blocked for {worst:.0} ms");
 }
 
@@ -2443,6 +2440,13 @@ fn wait_until(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool
 fn click(rt: &mut Runtime<State>, key: &str) {
     assert!(has_key(rt, key), "missing {key}");
     click_with(rt, key, Mods::NONE);
+    rt.frame(DT);
+}
+
+fn right_click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).expect("row");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
     rt.frame(DT);
 }
 
@@ -2614,47 +2618,114 @@ fn the_task_list_opens_from_the_corner_and_leaves_the_window_usable() {
 }
 
 #[test]
-fn compress_dialog_counts_files_and_runs_a_task() {
+fn compress_starts_at_once_and_flies_to_the_task_button() {
     let dir = make_busy_dir();
     let mut rt = runtime(state_from_dir(dir.path()));
     settle_map(&mut rt);
     let one = node(&rt, "one");
-    rt.update(|s, _| s.open_context_menu(one, 100.0, 100.0));
+    rt.update(|s, _| s.context_press(one, false, 100.0, 100.0));
     pump(&mut rt, 2);
     if !crate::state::CAN_COMPRESS {
         assert!(!has_key(&rt, "ctx-compress"));
         return;
     }
+    // A drive that can't do it says why and starts nothing.
+    let real = rt.state.compress_support.clone().unwrap();
+    rt.update(|s, _| s.compress_support = Some(Err("needs another drive".into())));
+    pump(&mut rt, 1);
+    assert!(!has_key(&rt, "ctx-uncompress"));
     click(&mut rt, "ctx-compress");
-    assert!(has_key(&rt, "compress-dialog"));
-    let real = rt.state.compress_dialog.as_ref().unwrap().backend.clone();
-    if real.as_ref().unwrap().is_err() {
-        assert!(has_key(&rt, "compress-start-off"));
-        rt.update(|s, _| s.fake_compress_backend());
-        pump(&mut rt, 2);
-    }
-    let d = rt.state.compress_dialog.as_ref().unwrap();
-    let plan = d.plan.as_ref().unwrap();
-    assert_eq!((plan.file_count(), plan.bytes), (300, 1_800_000));
-    let guess = d.estimate.unwrap().unwrap();
-    assert!(guess.saving > 1_500_000, "{guess:?}");
+    assert_eq!(rt.state.toast.as_ref().unwrap().0, "needs another drive");
+    assert!(rt.state.jobs.list.is_empty() && rt.state.flight.is_none());
 
-    // Run it on a worker, like the window does.
+    // Not known yet: the task finds out by itself.
     rt.state.headless_sync = false;
-    click(&mut rt, "compress-start");
-    assert!(rt.state.compress_dialog.is_none());
-    assert!(rt.state.tasks_open);
+    rt.update(|s, _| {
+        s.compress_support = None;
+        s.context_press(one, false, 100.0, 100.0);
+    });
+    pump(&mut rt, 1);
+    rt.click("ctx-compress");
+    assert!(!rt.state.modal_open() && !rt.state.tasks_open);
+    assert_eq!(rt.state.jobs.list.len(), 1);
+    pump(&mut rt, 3);
+    assert!(has_key(&rt, "flight"));
+    // Twice is refused while the first still runs.
+    if rt.state.jobs.is_busy() {
+        rt.state.compress_node(one, false);
+        assert_eq!(rt.state.jobs.list.len(), 1);
+    }
+    wait_until(&mut rt, "landing", |s| s.flight.is_none());
+    assert!(!has_key(&rt, "flight"));
     wait_until(&mut rt, "compress", |s| !s.jobs.is_busy());
     let job = &rt.state.jobs.list[0];
     println!("{}: {}", job.title(), job.detail());
-    if real.unwrap().is_ok() && cfg!(windows) {
-        assert!(job.detail().contains("300 files compressed"));
-        wait_until(&mut rt, "new sizes", |s| {
-            s.tree.as_ref().unwrap().node(one).allocated < 1_300_000
-        });
-    } else if cfg!(target_os = "linux") {
-        assert!(!job.detail().is_empty());
+    match real {
+        Err(reason) => assert_eq!(job.detail(), reason),
+        Ok(_) if cfg!(windows) => {
+            assert!(job.detail().contains("this run"), "{}", job.detail());
+            wait_until(&mut rt, "new sizes", |s| {
+                s.tree.as_ref().unwrap().node(one).allocated < 1_300_000
+            });
+            // Again: nothing was saved by this run, so nothing is claimed.
+            rt.state.compress_node(one, false);
+            wait_until(&mut rt, "again", |s| !s.jobs.is_busy());
+            let details: Vec<String> = rt.state.jobs.list.iter().map(|j| j.detail()).collect();
+            assert!(
+                details.contains(&"Already compressed".to_string()),
+                "{details:?}"
+            );
+        }
+        Ok(_) => assert!(!job.detail().is_empty()),
     }
+}
+
+#[test]
+fn a_compress_task_can_be_stopped_while_it_looks_through_the_files() {
+    if !crate::state::CAN_COMPRESS {
+        return;
+    }
+    let mut rt = runtime(State::from_tree("/big".into(), big_tree(), true));
+    settle_map(&mut rt);
+    rt.state.headless_sync = false;
+    rt.state.compress_support = None;
+    rt.state.compress_node(0, false);
+    let id = rt.state.jobs.list[0].id;
+    rt.state.toggle_pause(id);
+    rt.state.stop_job(id);
+    wait_until(&mut rt, "stop", |s| !s.jobs.is_busy());
+    // Nobody else holds the scan afterwards, so new sizes can go in.
+    wait_until(&mut rt, "scan is free", |s| {
+        s.tree
+            .as_ref()
+            .is_some_and(|t| std::sync::Arc::strong_count(t) == 1)
+    });
+}
+
+#[test]
+fn right_click_selects_like_explorer() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let (alpha, beta) = (node(&rt, "Alpha"), node(&rt, "Beta"));
+    right_click(&mut rt, &format!("row-d-{alpha}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.selected, alpha);
+    assert!(rt.state.context_menu.is_some());
+    key(&mut rt, Key::Escape);
+    // Inside a selection of several the selection stays; outside it is replaced.
+    click_with(&mut rt, &format!("row-d-{alpha}"), Mods::NONE);
+    click_with(&mut rt, &format!("row-d-{beta}"), Mods::CTRL);
+    assert_eq!(rt.state.multi.as_ref().unwrap().len(), 2);
+    right_click(&mut rt, &format!("row-d-{alpha}"));
+    pump(&mut rt, 2);
+    assert_eq!(rt.state.multi.as_ref().unwrap().len(), 2);
+    key(&mut rt, Key::Escape);
+    let root = rt.state.tree.as_ref().unwrap().root;
+    right_click(&mut rt, &format!("row-d-{root}"));
+    pump(&mut rt, 2);
+    assert!(rt.state.multi.is_none());
+    assert_eq!(rt.state.selected, root);
 }
 
 #[test]
@@ -2667,6 +2738,7 @@ fn settings_apply_at_once_and_are_saved() {
     settle_map(&mut rt);
     click(&mut rt, "settings-btn");
     assert!(has_key(&rt, "settings-dialog"));
+    click(&mut rt, "tab-view");
     click(&mut rt, "set-map");
     assert!(!rt.state.show_map);
     assert!(!has_key(&rt, "treemap"));
@@ -2685,15 +2757,20 @@ fn settings_apply_at_once_and_are_saved() {
     assert!(!rt.state.settings_open);
     assert_eq!(rt.state.settings.excludes, before);
     rt.update(|s, _| {
-        s.open_settings();
+        s.open_settings(crate::state::SettingsTab::Compression);
         s.excludes_edit.replace_text("*.zip, node_modules");
     });
     pump(&mut rt, 2);
-    click(&mut rt, "settings-done");
+    click(&mut rt, "set-excludes-edit");
+    assert!(has_key(&rt, "set-excludes"));
+    click(&mut rt, "settings-x");
     assert_eq!(
         crate::settings::Settings::load(&file).excludes,
         "*.zip, node_modules"
     );
+    // The toolbar buttons are the same settings.
+    click(&mut rt, "types-btn");
+    assert!(!crate::settings::Settings::load(&file).show_types);
     rt.state.reset_settings();
     assert_eq!(rt.state.basis, Basis::Allocated);
 }

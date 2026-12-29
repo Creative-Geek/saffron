@@ -1,19 +1,26 @@
 # Changelog
 
-## Unreleased
+## v2.0.0
 
-- **Compress folders in place:** right-click a file, folder or selection and choose **Compress…**. Files keep working as before and take less space. It suits things that rarely change, such as package caches, tools and games. The dialog shows how many files it covers and the likely saving before anything is touched, and the same dialog uncompresses.
-  - **Windows (NTFS):** the same compression as `compact /exe`, with four strengths.
-  - **Linux (btrfs):** LZO or ZSTD. Uncompressing needs Linux 6.17 or later. Other Linux file systems can't compress single files, so the entry is greyed out there.
+**Saffron v2.0.0** compresses folders in place, runs long work in the background and has a much cleaner window.
+
+- **Compress folders in place:** right-click a file, folder or selection and choose **Compress**. It starts at once, with no dialog. Files keep working as before and take less space, and **Uncompress** undoes it. It suits things that rarely change, such as package caches, tools and games.
+  - **Windows (NTFS):** the same compression as `compact /exe`. LZX, which saves the most, is the default.
+  - **Linux (btrfs):** ZSTD or LZO. Uncompressing needs Linux 6.17 or later. Other Linux file systems can't compress single files, so the entry is greyed out there.
   - Files that are in use, read-only, already compressed or that wouldn't shrink are left alone, as are Windows' own folders and games that use DirectStorage.
-- **Tasks:** deleting and compressing now run in the background. The button in the lower right shows progress, with pause and stop. Closing the window while a task runs asks first.
+- **Tasks:** deleting and compressing now run in the background. The button in the lower right shows progress, with pause and stop. The result says what that run saved. Closing the window while a task runs asks first.
+- **Cleaner window:** one toolbar replaces four rows of controls. The path is at the bottom, the file types panel shows the map's colours, and the **Items** column is gone because it only added up **Files** and **Folders**.
+- **Settings:** startup update check (off by default), administrator rights, map and file types, map sizes and depth, sorting, compression method and what never to compress. The map's **Logical/Allocated** and depth buttons are now here too.
+- **Moved:** CSV export is in the drive menu, and the update check is in **Settings → About**.
+- **Right-click selects** the item under the pointer, as in Explorer.
 - **Better permanent delete:** it carries on past files that can't be deleted and tells you which one failed, instead of stopping at the first.
 - **Recycle Bin:** Windows now asks before permanently deleting something too big for the Recycle Bin. It used to happen silently.
-- **Large scans stay responsive:** filtering and sorting the File View and drawing the map no longer freeze the window.
-- **Settings:** check for updates at startup (off by default), ask for administrator rights, show or hide the map and the file types, map sizes and depth, sorting, compression strength and what never to compress.
-- **Map button:** hides the map to give the list the whole window.
-- **About** window with links and the log folder.
+- **Large scans stay responsive:** filtering and sorting the file list and drawing the map no longer freeze the window.
 - **Fixed:** folder scans on Windows ignored the space saved by files compressed with `compact /exe`. Scans of whole drives were already right.
+
+In v1.3.0 or v1.4.0, use **Updates → Update Now**. The Windows program is not Authenticode-signed, so SmartScreen may warn on first download. macOS is not packaged yet.
+
+**Full changelog:** https://github.com/Creative-Geek/saffron/compare/v1.4.0...v2.0.0
 
 ## v1.4.0
 

@@ -11,10 +11,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 
 use rune::Waker;
-use saffron_engine::compress::{self, Known, Operation, Plan};
+use saffron_engine::compress::{self, Backend, Excludes, Known, Operation, Plan, PlanOptions};
 use saffron_engine::jobs::{Control, JobProgress, JobSnapshot, Phase};
+use saffron_engine::{CancelToken, Tree};
 
 use crate::logging::log_line;
+use crate::settings::Settings;
 use crate::state::DeleteItem;
 use crate::util::*;
 
@@ -64,11 +66,114 @@ pub enum Work {
         permanent: bool,
     },
     Compress {
-        plan: Arc<Plan>,
-        operation: Operation,
+        /// What to do, being worked out since the task was made.
+        ready: mpsc::Receiver<Result<Option<Prepared>, String>>,
         /// Where to remember files that do not shrink.
         known: Option<PathBuf>,
     },
+}
+
+/// The files of a compress task and how to treat them.
+pub struct Prepared {
+    plan: Plan,
+    operation: Operation,
+    facts: Facts,
+}
+
+/// Kept from the plan for the result text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Facts {
+    /// Logical and on-disk size of everything selected, before the run.
+    size: u64,
+    on_disk: u64,
+    already: u64,
+    games: usize,
+    planned: u64,
+    excluded: u64,
+    system_folders: bool,
+}
+
+/// Work out what a compress task covers on a thread of its own, right away. A task that waits
+/// for its turn then holds only the finished list, not the whole scan. The answer is `None` when
+/// cancelled and an error when the drive can't do it.
+pub fn prepare_compress(
+    tree: Arc<Tree>,
+    items: &[DeleteItem],
+    uncompress: bool,
+    settings: &Settings,
+    cancel: &CancelToken,
+    inline: bool,
+) -> mpsc::Receiver<Result<Option<Prepared>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let nodes: Vec<u32> = items.iter().map(|i| i.node).collect();
+    let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+    let (settings, cancel) = (settings.clone(), cancel.clone());
+    let work = move || {
+        let backend = support_for(&paths)?;
+        if uncompress && !backend.can_uncompress() {
+            return Err("Uncompressing on btrfs needs Linux 6.17 or later".to_string());
+        }
+        let opts = PlanOptions {
+            excludes: Excludes::parse(&settings.excludes).unwrap_or_default(),
+            // DirectStorage is a Windows feature.
+            include_direct_storage: !cfg!(windows) || !settings.protect_games,
+            everything: uncompress,
+        };
+        let sum = |f: fn(&saffron_engine::Node) -> u64| -> u64 {
+            nodes.iter().map(|&n| f(tree.node(n))).sum()
+        };
+        let (size, on_disk) = (sum(|n| n.size), sum(|n| n.allocated));
+        let Some(plan) = compress::plan(&tree, &nodes, &opts, &cancel) else {
+            return Ok(None);
+        };
+        Ok(Some(Prepared {
+            facts: Facts {
+                size,
+                on_disk,
+                already: plan.already.0,
+                planned: plan.file_count(),
+                excluded: plan.excluded.0,
+                system_folders: plan.system_folders,
+                games: if opts.include_direct_storage {
+                    0
+                } else {
+                    plan.direct_storage.len()
+                },
+            },
+            plan,
+            operation: if uncompress {
+                Operation::Uncompress
+            } else {
+                Operation::Compress {
+                    codec: settings.codec(backend),
+                    new_files: settings.compress_new_files,
+                }
+            },
+        }))
+    };
+    let run = move || {
+        // A panic drops the sender, which the task reports as a crash.
+        let _ = tx.send(work());
+    };
+    if inline {
+        run();
+    } else {
+        let _ = std::thread::Builder::new().spawn(run);
+    }
+    rx
+}
+
+fn support_for(paths: &[String]) -> Result<Backend, String> {
+    let mut found = Err("Nothing to do".to_string());
+    let mut checked = HashSet::new();
+    for path in paths {
+        let path = Path::new(path);
+        // Entries of one folder are on one drive, except for a drive root itself.
+        if checked.insert(path.parent()) || path.parent().is_none() {
+            found = Ok(compress::support(path)?);
+        }
+    }
+    found
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +218,9 @@ pub enum Outcome {
         stopped: bool,
         error: Option<String>,
     },
-    Compress(compress::Report),
+    Compress(compress::Report, Facts),
+    /// Nothing was touched, for this reason.
+    Refused(String),
     /// The worker died.
     Crashed,
 }
@@ -142,6 +249,8 @@ pub struct Job {
     /// The scan the item nodes belong to.
     pub generation: u64,
     pub control: Control,
+    /// Ends the preparation of a compress task.
+    pub cancel: CancelToken,
     pub progress: JobProgress,
     pub status: Status,
     /// Last counters read for display.
@@ -168,6 +277,7 @@ impl Job {
             items,
             generation,
             control: Control::new(),
+            cancel: CancelToken::new(),
             progress: JobProgress::new(),
             status: Status::Queued(work),
             shown: JobSnapshot::default(),
@@ -183,6 +293,11 @@ impl Job {
 
     pub fn is_running(&self) -> bool {
         matches!(self.status, Status::Running(_))
+    }
+
+    pub fn stop(&self) {
+        self.control.stop();
+        self.cancel.cancel();
     }
 
     pub fn title(&self) -> String {
@@ -232,28 +347,25 @@ impl Job {
         let mut parts = Vec::new();
         match phase {
             Phase::Running => {}
-            Phase::Pausing => parts.push("Pausing after the current files…".to_string()),
+            Phase::Pausing => parts.push("Pausing…".to_string()),
             Phase::Paused => parts.push("Paused".to_string()),
-            Phase::Stopping => parts.push("Stopping after the current files…".to_string()),
+            Phase::Stopping => parts.push("Stopping…".to_string()),
         }
-        if p.total_bytes > 0 {
-            parts.push(format!(
-                "{} of {}",
-                fmt_bytes(p.bytes.min(p.total_bytes)),
-                fmt_bytes(p.total_bytes)
-            ));
-        }
-        if p.total_files > 0 {
+        if matches!(self.kind, Kind::Compress | Kind::Uncompress) {
+            if p.total_files == 0 && phase == Phase::Running {
+                parts.push("Looking through the files…".into());
+            }
+            if p.saved > 0 {
+                parts.push(format!("{} saved", fmt_bytes(p.saved as u64)));
+            }
+        } else if p.total_files > 0 {
             parts.push(format!(
                 "{} of {} files",
                 fmt_thousands(p.files.min(p.total_files)),
                 fmt_thousands(p.total_files)
             ));
         } else if p.files > 0 {
-            parts.push(format!("{} files", fmt_thousands(p.files)));
-        }
-        if p.saved > 0 {
-            parts.push(format!("{} saved", fmt_bytes(p.saved as u64)));
+            parts.push(files(p.files));
         }
         if p.failed > 0 {
             parts.push(format!("{} failed", fmt_thousands(p.failed)));
@@ -351,14 +463,20 @@ fn perform(work: Work, items: &[DeleteItem], control: &Control, progress: &JobPr
                 error,
             }
         }
-        Work::Compress {
-            plan,
-            operation,
-            known,
-        } => {
-            let known = known.map_or_else(Known::default, |path| Known::load(&path));
-            Outcome::Compress(compress::run(&plan, operation, &known, control, progress))
-        }
+        Work::Compress { ready, known } => match ready.recv() {
+            Ok(Ok(Some(p))) => {
+                let known = known.map_or_else(Known::default, |path| Known::load(&path));
+                let report = compress::run(&p.plan, p.operation, &known, control, progress);
+                Outcome::Compress(report, p.facts)
+            }
+            Ok(Ok(None)) => {
+                let mut report = compress::Report::default();
+                report.stopped = true;
+                Outcome::Compress(report, Facts::default())
+            }
+            Ok(Err(reason)) => Outcome::Refused(reason),
+            Err(_) => Outcome::Crashed,
+        },
     }
 }
 
@@ -406,7 +524,7 @@ impl Jobs {
 
     pub fn stop_all(&self) {
         for job in self.active() {
-            job.control.stop();
+            job.stop();
         }
     }
 
@@ -508,6 +626,7 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
             End::Failed,
             "Something went wrong inside Saffron. Press Scan to see what was done.".into(),
         ),
+        Outcome::Refused(reason) => (End::Failed, reason.clone()),
         Outcome::Delete {
             removed,
             stopped,
@@ -546,40 +665,60 @@ fn summarize(job: &Job, outcome: &Outcome) -> (End, String) {
                 ),
             }
         }
-        Outcome::Compress(r) => {
+        Outcome::Compress(r, facts) => {
             let mut parts = Vec::new();
             let space = r.saved.unsigned_abs();
             let compressing = job.kind == Kind::Compress;
-            if r.changed > 0 && space > 0 {
+            if r.changed == 0 {
+                let trouble = r.fatal.is_some() || r.in_use + r.shared + r.denied + r.failed > 0;
+                let already = facts.already + r.already > 0;
+                parts.push(match compressing {
+                    _ if r.stopped => "Nothing was changed".into(),
+                    // Said below.
+                    _ if trouble => String::new(),
+                    false => "Nothing here is compressed".into(),
+                    true if already && r.incompressible == 0 => "Already compressed".into(),
+                    true if already => "Nothing more to save".into(),
+                    true if facts.games > 0 => String::new(),
+                    true if facts.system_folders => "Windows' own folders are left alone".into(),
+                    true if facts.planned == 0 && facts.excluded > 0 => {
+                        "Settings say never to compress this".into()
+                    }
+                    true => "Nothing here gets smaller".into(),
+                });
+            } else if space > 0 {
                 parts.push(match (compressing, r.saved > 0) {
-                    (true, true) => format!("Saved {}", fmt_bytes(space)),
+                    (true, true) => format!("Saved {} this run", fmt_bytes(space)),
                     (false, false) => format!("Now uses {} more", fmt_bytes(space)),
                     // Something else on the drive changed more than this did.
-                    _ if r.measured_from_free_space => String::new(),
+                    _ if r.measured_from_free_space => files(r.changed),
                     (true, false) => format!("Uses {} more", fmt_bytes(space)),
                     (false, true) => format!("Uses {} less", fmt_bytes(space)),
                 });
+                // btrfs does not say what files take up on disk.
+                if compressing && !r.measured_from_free_space {
+                    let now = (facts.on_disk as i64 - r.saved).max(0) as u64;
+                    if now < facts.size {
+                        parts.push(format!(
+                            "{} now takes {}",
+                            fmt_bytes(facts.size),
+                            fmt_bytes(now)
+                        ));
+                    }
+                }
+            } else {
+                parts.push(files(r.changed));
             }
-            parts.push(match (r.changed, compressing) {
-                (0, _) => "Nothing to change".into(),
-                (n, true) => format!("{} compressed", files(n)),
-                (n, false) => format!("{} uncompressed", files(n)),
-            });
+            if compressing && facts.games > 0 {
+                parts.push(match facts.games {
+                    1 => "1 DirectStorage game left alone".into(),
+                    n => format!("{n} DirectStorage games left alone"),
+                });
+            }
             for (n, why) in [
-                (
-                    r.already,
-                    if compressing {
-                        "already compressed"
-                    } else {
-                        "not compressed"
-                    },
-                ),
-                (r.incompressible, "wouldn't shrink"),
                 (r.in_use, "in use"),
                 (r.shared, "shared with a snapshot or copy"),
-                (r.special, "read-only or system"),
                 (r.denied, "no permission"),
-                (r.gone, "gone"),
                 (r.failed, "failed"),
             ] {
                 if n > 0 {

@@ -129,9 +129,7 @@ pub fn trash_label() -> &'static str {
 
 pub const WIN_W: f32 = 1440.0;
 pub const WIN_H: f32 = 900.0;
-pub const HEADER_H: f32 = 42.0;
-pub const SCAN_BAR_H: f32 = 86.0;
-pub const CRUMBS_H: f32 = 28.0;
+pub const HEADER_H: f32 = 44.0;
 pub const FOOTER_H: f32 = 28.0;
 pub const TYPES_W: f32 = 340.0;
 pub const TYPES_MIN_W: f32 = 250.0;
@@ -148,7 +146,6 @@ pub const SEARCH_DEBOUNCE: f64 = 0.22;
 pub const COL_PCT: f32 = 98.0;
 pub const COL_SIZE: f32 = 82.0;
 pub const COL_ALLOC: f32 = 88.0;
-pub const COL_ITEMS: f32 = 66.0;
 pub const COL_FILES: f32 = 66.0;
 pub const COL_FOLDERS: f32 = 68.0;
 pub const COL_MODIFIED: f32 = 134.0;

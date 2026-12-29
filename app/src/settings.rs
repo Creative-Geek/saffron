@@ -25,6 +25,8 @@ pub struct Settings {
     /// Name patterns never compressed.
     pub excludes: String,
     pub protect_games: bool,
+    /// btrfs: files added to a compressed folder later are compressed too.
+    pub compress_new_files: bool,
 }
 
 impl Default for Settings {
@@ -37,10 +39,11 @@ impl Default for Settings {
             basis: Basis::Allocated,
             depth: DepthMode::All,
             sort: SortKey::Size,
-            codec_windows: Codec::Xpress8k,
+            codec_windows: Codec::Lzx,
             codec_btrfs: Codec::Zstd,
             excludes: DEFAULT_EXCLUDES.to_string(),
             protect_games: true,
+            compress_new_files: false,
         }
     }
 }
@@ -117,6 +120,7 @@ impl Settings {
                 .as_str()
                 .map_or(d.excludes, str::to_string),
             protect_games: flag("protect_directstorage_games", d.protect_games),
+            compress_new_files: flag("compress_new_files", d.compress_new_files),
         }
     }
 
@@ -146,6 +150,7 @@ impl Settings {
             ("compression_btrfs", json!(self.codec_btrfs.id())),
             ("never_compress", json!(self.excludes)),
             ("protect_directstorage_games", json!(self.protect_games)),
+            ("compress_new_files", json!(self.compress_new_files)),
         ] {
             out.insert(key.to_string(), value);
         }
@@ -208,10 +213,11 @@ mod tests {
             basis: Basis::Logical,
             depth: DepthMode::Two,
             sort: SortKey::Name,
-            codec_windows: Codec::Lzx,
+            codec_windows: Codec::Xpress4k,
             codec_btrfs: Codec::Lzo,
             excludes: "*.zip".into(),
             protect_games: false,
+            compress_new_files: true,
         };
         changed.save(&path).unwrap();
         assert_eq!(Settings::load(&path), changed);

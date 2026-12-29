@@ -32,7 +32,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub use estimate::{Estimate, estimate};
 pub use known::Known;
 pub use plan::{DEFAULT_EXCLUDES, Excludes, Plan, PlanOptions, plan};
 
@@ -75,17 +74,6 @@ impl Codec {
             .into_iter()
             .chain(Self::BTRFS)
             .find(|c| c.id() == id)
-    }
-
-    /// Bytes compressed as one unit.
-    fn chunk(self) -> usize {
-        match self {
-            Codec::Xpress4k => 4 << 10,
-            Codec::Xpress8k => 8 << 10,
-            Codec::Xpress16k => 16 << 10,
-            Codec::Lzx => 32 << 10,
-            Codec::Lzo | Codec::Zstd => 128 << 10,
-        }
     }
 }
 

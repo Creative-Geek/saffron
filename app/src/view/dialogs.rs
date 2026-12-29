@@ -1,17 +1,17 @@
-//! Task list, compress dialog, settings, about and the question before closing.
+//! Task list, settings and the question before closing.
 
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, text, text_input, tok::type_};
-use saffron_engine::compress::{Backend, Codec};
+use saffron_engine::compress::Codec;
 use saffron_engine::jobs::Phase;
 
 use super::{
-    black_alpha, body_style, bold_style, button, button_style, destructive_button, divider,
-    seg_button, small_bold, small_style, title_style,
+    black_alpha, body_style, bold_style, button, destructive_button, divider, seg_button,
+    small_bold, small_style, title_style, with_tip,
 };
 use crate::icons;
 use crate::jobs::{End, Job, Kind, Status};
 use crate::settings::{DEPTHS, SORTS};
-use crate::state::{Basis, State};
+use crate::state::{Basis, FLY_SECS, GLOW_SECS, SettingsTab, State};
 use crate::util::*;
 
 const AMBER: u32 = 0xf0c04a;
@@ -21,9 +21,7 @@ pub fn overlays(s: &State, mut root: El) -> El {
     for layer in [
         // While scanning it goes above that overlay instead.
         tasks_panel(s).filter(|_| !s.scanning),
-        compress_dialog(s),
         settings_dialog(s),
-        about_dialog(s),
     ]
     .into_iter()
     .flatten()
@@ -48,8 +46,8 @@ pub fn tasks_while_scanning(s: &State, mut root: El) -> El {
             .h_full()
             .items_end()
             .justify_end()
-            .px(12.0)
-            .pb((FOOTER_H - 21.0) / 2.0)
+            .px(10.0)
+            .pb((FOOTER_H - 22.0) / 2.0)
             .child(tasks_button(s, "tasks-btn-scanning")),
     )
 }
@@ -63,7 +61,7 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn build(self, body: El, footer: El) -> El {
+    fn build(self, body: El, footer: Option<El>) -> El {
         let close = self.close;
         let backdrop = el()
             .key(format!("{}-backdrop", self.key))
@@ -94,18 +92,21 @@ impl Dialog {
                 "Close",
                 close,
             ));
-        let dialog = col()
+        let mut dialog = col()
             .key(format!("{}-dialog", self.key))
             .w(self.width)
             .fill(PANEL)
             .border(1.0, BORDER)
             .radius(8.0)
+            .clip_rounded(8.0)
             .shadow(10.0, 24.0, black_alpha(0.6))
             .on_press(|_: &mut State| {})
             .child(header)
             .child(divider())
-            .child(body)
-            .child(footer.w_full().px(16.0).pb(14.0).gap(8.0).items_center());
+            .child(body);
+        if let Some(footer) = footer {
+            dialog = dialog.child(footer.w_full().px(16.0).pb(14.0).gap(8.0).items_center());
+        }
         col()
             .absolute(0.0, 0.0)
             .w_full()
@@ -143,18 +144,6 @@ fn paragraph(value: impl Into<String>) -> El {
         .color(DIM)
         .w_full()
         .wrap()
-}
-
-/// An unavailable look for a button that would do nothing.
-fn off_button(key: &str, label: &str) -> El {
-    el().key(key)
-        .h(28.0)
-        .px(10.0)
-        .center()
-        .radius(4.0)
-        .fill(PANEL2)
-        .border(1.0, DIVIDER)
-        .child(text(label).font(small_bold()).color(DIM2))
 }
 
 fn switch(key: &str, label: &str, on: bool, on_press: impl Fn(&mut State) + 'static) -> El {
@@ -207,7 +196,16 @@ pub fn tasks_button(s: &State, key: &'static str) -> El {
             }
         )
     });
-    let color = if count > 0 {
+    // Lights up when the icon of a new task lands on it.
+    let glow = s
+        .flight
+        .as_ref()
+        .and_then(|f| Some((s.now - f.start? - FLY_SECS) / GLOW_SECS))
+        .filter(|t| (0.0..1.0).contains(t))
+        .map_or(0.0, |t| 1.0 - t as f32);
+    let color = if glow > 0.0 {
+        TEXT
+    } else if count > 0 {
         rgb(AMBER)
     } else if troubled {
         DANGER
@@ -217,13 +215,18 @@ pub fn tasks_button(s: &State, key: &'static str) -> El {
     let mut b = row()
         .key(key)
         .role("button")
-        .label("Tasks")
-        .h(21.0)
+        .h(22.0)
         .px(6.0)
         .gap(6.0)
         .items_center()
         .radius(3.0)
-        .fill(if s.tasks_open { PANEL3 } else { PANEL })
+        .fill(if glow > 0.0 {
+            rgb(AMBER).alpha(glow * 0.6)
+        } else if s.tasks_open {
+            PANEL3
+        } else {
+            PANEL
+        })
         .hover_fill(rgb(0x41414b))
         .on_press(|s: &mut State| s.tasks_open = !s.tasks_open)
         .child(icon(&icons::TASKS, 15.0).color(color));
@@ -239,10 +242,10 @@ pub fn tasks_button(s: &State, key: &'static str) -> El {
     if count > 1 {
         b = b.child(text(count.to_string()).font(small_bold()).color(TEXT));
     }
-    b
+    with_tip(b, key, "Tasks")
 }
 
-const TASKS_W: f32 = 430.0;
+const TASKS_W: f32 = 380.0;
 
 fn tasks_panel(s: &State) -> Option<El> {
     if !s.tasks_open {
@@ -265,7 +268,7 @@ fn tasks_panel(s: &State) -> Option<El> {
         );
     if ended {
         head = head.child(
-            seg_button("tasks-clear", "Clear finished", false)
+            seg_button("tasks-clear", "Clear", false)
                 .on_press(|s: &mut State| s.jobs.clear_ended()),
         );
     }
@@ -285,11 +288,11 @@ fn tasks_panel(s: &State) -> Option<El> {
         });
     if s.jobs.list.is_empty() {
         list = list.child(
-            row().w_full().h(76.0).center().child(
-                text("Deleting and compressing shows up here")
-                    .font(body_style())
-                    .color(DIM),
-            ),
+            row()
+                .w_full()
+                .h(76.0)
+                .center()
+                .child(text("No tasks").font(body_style()).color(DIM)),
         );
     }
     // Unfinished ones first in the order they run, then the latest results.
@@ -327,10 +330,11 @@ fn tasks_panel(s: &State) -> Option<El> {
     )
 }
 
-fn job_icon(kind: Kind) -> &'static Icon {
+pub fn job_icon(kind: Kind) -> &'static Icon {
     match kind {
         Kind::Trash | Kind::Delete => &icons::TRASH,
-        Kind::Compress | Kind::Uncompress => &icons::COMPRESS,
+        Kind::Compress => &icons::COMPRESS,
+        Kind::Uncompress => &icons::EXPAND,
     }
 }
 
@@ -409,351 +413,34 @@ fn job_row(s: &State, job: &Job) -> El {
             .w_full()
             .wrap_anywhere(),
     );
-    if job.is_running() && !job.shown.current.is_empty() {
-        out = out.child(
-            text(job.shown.current.clone())
-                .font(small_style())
-                .color(DIM2)
-                .w_full()
-                .truncate(),
-        );
-    }
     out
-}
-
-// ── compress ────────────────────────────────────────────────────────────────────────────
-
-fn codec_text(codec: Codec) -> (&'static str, &'static str) {
-    match codec {
-        Codec::Xpress4k => ("Light", "XPRESS4K: the fastest, saves the least."),
-        Codec::Xpress8k => ("Balanced", "XPRESS8K: a good middle ground."),
-        Codec::Xpress16k => (
-            "Strong",
-            "XPRESS16K: saves a little more, with slightly more work to read.",
-        ),
-        Codec::Lzx => (
-            "Smallest",
-            "LZX: saves the most, but takes much longer and is slower to read. \
-             Best for things you rarely open.",
-        ),
-        Codec::Lzo => ("Light", "LZO: the fastest, saves less."),
-        Codec::Zstd => ("Balanced", "ZSTD: saves more and still reads quickly."),
-    }
-}
-
-fn strengths(
-    prefix: &str,
-    codecs: &'static [Codec],
-    chosen: Option<Codec>,
-    pick: fn(&mut State, Codec),
-) -> El {
-    let mut r = row().gap(4.0).items_center();
-    for &codec in codecs {
-        let key = format!("{prefix}-{}", codec.id());
-        r = r.child(
-            seg_button(&key, codec_text(codec).0, chosen == Some(codec))
-                .on_press(move |s: &mut State| pick(s, codec)),
-        );
-    }
-    r
-}
-
-fn fact(label: &str, value: String) -> El {
-    row()
-        .w_full()
-        .items_start()
-        .gap(10.0)
-        .child(text(label).font(small_style()).color(DIM).w(112.0))
-        .child(
-            text(value)
-                .font(body_style())
-                .color(TEXT)
-                .grow(1.0)
-                .shrink()
-                .wrap(),
-        )
-}
-
-fn check_line(key: &str, label: &str, on: bool, on_press: fn(&mut State)) -> El {
-    row()
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .child(switch(key, label, on, on_press))
-        .child(
-            text(label)
-                .font(body_style())
-                .color(TEXT)
-                .grow(1.0)
-                .shrink(),
-        )
-}
-
-fn count_of(n: u64, bytes: u64) -> String {
-    let s = if n == 1 { "" } else { "s" };
-    format!("{} file{s}, {}", fmt_thousands(n), fmt_bytes(bytes))
-}
-
-fn compress_dialog(s: &State) -> Option<El> {
-    let d = s.compress_dialog.as_ref()?;
-    let mut body = col().w_full().padding(16.0).gap(12.0);
-    let mut footer = row().child(
-        button("compress-settings", "Compression settings", false)
-            .on_press(|s: &mut State| s.open_settings()),
-    );
-    footer = footer.child(el().grow(1.0)).child(
-        button("compress-cancel", "Cancel", false).on_press(|s: &mut State| s.close_compress()),
-    );
-
-    let backend = match &d.backend {
-        Some(Ok(backend)) => Some(*backend),
-        Some(Err(reason)) => {
-            body = body
-                .child(
-                    text("This can't be compressed here")
-                        .font(title_style())
-                        .color(TEXT),
-                )
-                .child(paragraph(reason.clone()));
-            None
-        }
-        None => None,
-    };
-    if !matches!(d.backend, Some(Err(_))) {
-        body = body
-            .child(
-                row()
-                    .gap(4.0)
-                    .child(
-                        seg_button("compress-mode-on", "Compress", !d.uncompress)
-                            .on_press(|s: &mut State| s.set_dialog_uncompress(false)),
-                    )
-                    .child(
-                        seg_button("compress-mode-off", "Uncompress", d.uncompress)
-                            .on_press(|s: &mut State| s.set_dialog_uncompress(true)),
-                    ),
-            )
-            .child(paragraph(if d.uncompress {
-                "Store compressed files normally again. This needs free space for their \
-                     full size."
-            } else if cfg!(windows) {
-                "Files keep working as before; Windows unpacks them as they are read. A file \
-                     that is changed later goes back to its full size, so this suits files that \
-                     rarely change."
-            } else {
-                "Files keep working as before; the drive unpacks them as they are read. This \
-                     suits files that rarely change."
-            }));
-        if d.uncompress && backend.is_some_and(|b| !b.can_uncompress()) {
-            body = body.child(note(
-                "Uncompressing on btrfs needs Linux 6.17 or later.",
-                DANGER,
-            ));
-        } else {
-            if let (Some(backend), false) = (backend, d.uncompress) {
-                let codec = s.dialog_codec();
-                body = body.child(
-                    col()
-                        .w_full()
-                        .gap(5.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(10.0)
-                                .items_center()
-                                .child(text("Strength").font(small_style()).color(DIM).w(112.0))
-                                .child(strengths(
-                                    "compress",
-                                    backend.codecs(),
-                                    codec,
-                                    State::set_dialog_codec,
-                                )),
-                        )
-                        .child(note(codec.map_or("", |c| codec_text(c).1), DIM)),
-                );
-            }
-            body = body.child(compress_facts(s, backend));
-        }
-    }
-    let label = if d.uncompress {
-        "Uncompress"
-    } else {
-        "Compress"
-    };
-    footer = footer.child(if d.ready() {
-        button("compress-start", label, true).on_press(|s: &mut State| s.start_compress())
-    } else {
-        off_button("compress-start-off", label)
-    });
-    Some(
-        Dialog {
-            key: "compress",
-            width: 560.0,
-            icon: &icons::COMPRESS,
-            title: format!("{label} {}", d.name),
-            close: State::close_compress,
-        }
-        .build(body, footer),
-    )
-}
-
-/// What the run would cover, and the prediction.
-fn compress_facts(s: &State, backend: Option<Backend>) -> El {
-    let Some(d) = &s.compress_dialog else {
-        return el();
-    };
-    let mut out = col()
-        .key("compress-facts")
-        .w_full()
-        .padding(12.0)
-        .gap(6.0)
-        .radius(4.0)
-        .fill(PANEL2)
-        .border(1.0, DIVIDER);
-    if d.failed {
-        return out.child(note(
-            "Something went wrong while looking at the files.",
-            DANGER,
-        ));
-    }
-    let Some(plan) = &d.plan else {
-        return out.child(
-            text("Looking through the files…")
-                .font(body_style())
-                .color(DIM),
-        );
-    };
-    let (already, already_saved) = plan.already;
-    if d.uncompress {
-        out = out.child(fact("To check", count_of(plan.file_count(), plan.bytes)));
-        if already > 0 {
-            out = out.child(fact(
-                "Compressed now",
-                format!(
-                    "{} files, would use {} more",
-                    fmt_thousands(already),
-                    fmt_bytes(already_saved)
-                ),
-            ));
-        }
-    } else {
-        out = out.child(fact(
-            "To compress",
-            match plan.file_count() {
-                0 => "Nothing left to compress here".into(),
-                n => count_of(n, plan.bytes),
-            },
-        ));
-        if plan.file_count() > 0 {
-            let guess = match d.estimate {
-                None => "Estimating…".to_string(),
-                Some(None) => "Could not be estimated".to_string(),
-                Some(Some(e)) if e.saving < e.bytes / 50 => {
-                    "Hardly anything; these files don't shrink much".to_string()
-                }
-                Some(Some(e)) => format!(
-                    "About {} ({} → {})",
-                    fmt_bytes(e.saving),
-                    fmt_bytes(e.bytes),
-                    fmt_bytes(e.bytes - e.saving)
-                ),
-            };
-            out = out.child(fact("Likely saving", guess).key("compress-estimate"));
-        }
-        if already > 0 {
-            out = out.child(fact(
-                "Already done",
-                format!(
-                    "{} files, saving {}",
-                    fmt_thousands(already),
-                    fmt_bytes(already_saved)
-                ),
-            ));
-        }
-        let mut skipped = Vec::new();
-        if plan.excluded.0 > 0 {
-            skipped.push(format!(
-                "{} by type or name ({})",
-                fmt_thousands(plan.excluded.0),
-                fmt_bytes(plan.excluded.1)
-            ));
-        }
-        if plan.small > 0 {
-            skipped.push(format!("{} too small to shrink", fmt_thousands(plan.small)));
-        }
-        if plan.system_folders {
-            skipped.push("Windows' own folders".into());
-        }
-        if !skipped.is_empty() {
-            out = out.child(fact("Left alone", skipped.join(", ")));
-        }
-    }
-    let mut all = col().w_full().gap(12.0).child(out);
-    if cfg!(windows) && !d.uncompress && !plan.direct_storage.is_empty() {
-        let shown: Vec<&str> = plan
-            .direct_storage
-            .iter()
-            .take(3)
-            .map(String::as_str)
-            .collect();
-        let more = plan.direct_storage.len() - shown.len();
-        let mut list = shown.join("\n");
-        if more > 0 {
-            list.push_str(&format!("\n…and {more} more"));
-        }
-        all = all.child(
-            col()
-                .key("compress-games")
-                .w_full()
-                .gap(6.0)
-                .child(note(
-                    "Games that seem to use DirectStorage. Compressing them can make them load \
-                     slower:",
-                    rgb(AMBER),
-                ))
-                .child(note(list, DIM).wrap_anywhere())
-                .child(check_line(
-                    "compress-games-switch",
-                    "Compress these games too",
-                    d.include_games,
-                    State::toggle_dialog_games,
-                )),
-        );
-    }
-    if !d.uncompress && matches!(backend, Some(Backend::Btrfs { .. })) {
-        all = all
-            .child(check_line(
-                "compress-new-switch",
-                "Also compress files added to these folders later",
-                d.new_files,
-                State::toggle_dialog_new_files,
-            ))
-            .child(note(
-                "Files shared with snapshots or copies are left alone, because rewriting them \
-                 would use more space.",
-                DIM,
-            ));
-    }
-    all
 }
 
 // ── settings ────────────────────────────────────────────────────────────────────────────
 
-fn section(title: &str) -> El {
-    text(title).font(small_bold()).color(rgb(AMBER)).mt(4.0)
+fn codec_text(codec: Codec) -> (&'static str, &'static str) {
+    match codec {
+        Codec::Xpress4k => ("XPRESS4K", "Fastest, saves the least"),
+        Codec::Xpress8k => ("XPRESS8K", "Fast"),
+        Codec::Xpress16k => ("XPRESS16K", "Saves a little more"),
+        Codec::Lzx => ("LZX", "Saves the most"),
+        Codec::Lzo => ("LZO", "Fastest, saves less"),
+        Codec::Zstd => ("ZSTD", "Saves the most"),
+    }
 }
 
 fn setting(label: &str, hint: &str, control: El) -> El {
     let mut words = col()
         .grow(1.0)
         .shrink()
-        .gap(2.0)
+        .gap(1.0)
         .child(text(label).font(body_style()).color(TEXT));
     if !hint.is_empty() {
-        words = words.child(note(hint, DIM));
+        words = words.child(note(hint, DIM2));
     }
     row()
         .w_full()
+        .min_h(34.0)
         .gap(16.0)
         .items_center()
         .child(words)
@@ -776,33 +463,110 @@ fn settings_dialog(s: &State) -> Option<El> {
     if !s.settings_open {
         return None;
     }
-    let v = &s.settings;
-    let mut body = col()
-        .key("settings-body")
+    let mut tabs = col().w(148.0).h_full().padding(8.0).gap(2.0).fill(PANEL2);
+    for (tab, key, ic, label) in [
+        (
+            SettingsTab::General,
+            "tab-general",
+            &icons::SETTINGS,
+            "General",
+        ),
+        (SettingsTab::View, "tab-view", &icons::MAP, "View"),
+        (
+            SettingsTab::Compression,
+            "tab-compression",
+            &icons::COMPRESS,
+            "Compression",
+        ),
+        (SettingsTab::About, "tab-about", &icons::INFO, "About"),
+    ] {
+        if tab == SettingsTab::Compression && !crate::state::CAN_COMPRESS {
+            continue;
+        }
+        let on = s.settings_tab == tab;
+        tabs = tabs.child(
+            row()
+                .key(key)
+                .role("tab")
+                .label(label)
+                .w_full()
+                .h(30.0)
+                .px(9.0)
+                .gap(9.0)
+                .items_center()
+                .radius(4.0)
+                .fill(if on { PANEL3 } else { PANEL2 })
+                .hover_fill(HOVER)
+                .child(icon(ic, 15.0).color(if on { rgb(AMBER) } else { DIM }))
+                .child(
+                    text(label)
+                        .font(body_style())
+                        .color(if on { TEXT } else { DIM }),
+                )
+                .on_press(move |s: &mut State| s.settings_tab = tab),
+        );
+    }
+    let page = match s.settings_tab {
+        SettingsTab::General => general_page(s),
+        SettingsTab::View => view_page(s),
+        SettingsTab::Compression => compression_page(s),
+        SettingsTab::About => about_page(),
+    };
+    let body = row()
         .w_full()
-        .max_h((s.win_h - 170.0).max(200.0))
-        .padding(16.0)
-        .gap(12.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(section("At startup"))
-        .child(setting_switch!(
-            s,
-            "set-updates",
-            "Check for updates",
-            "Asks GitHub for the latest version. Nothing about you or your files is sent.",
-            check_updates
-        ));
+        .h(300.0f32.min((s.win_h - 80.0).max(200.0)))
+        .child(tabs)
+        .child(
+            page.key("settings-page")
+                .grow(1.0)
+                .shrink()
+                .h_full()
+                .px(18.0)
+                .py(12.0)
+                .gap(8.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                }),
+        );
+    Some(
+        Dialog {
+            key: "settings",
+            width: 600.0,
+            icon: &icons::SETTINGS,
+            title: "Settings".into(),
+            close: State::close_settings,
+        }
+        .build(body, None),
+    )
+}
+
+fn general_page(s: &State) -> El {
+    let mut page = col().child(setting_switch!(
+        s,
+        "set-updates",
+        "Check for updates at startup",
+        "",
+        check_updates
+    ));
     if cfg!(windows) {
-        body = body.child(setting_switch!(
+        page = page.child(setting_switch!(
             s,
             "set-elevate",
             "Ask for administrator rights",
-            "Needed for the fast scan of whole NTFS drives. Without it, scanning takes longer.",
+            "Makes scanning whole drives much faster",
             elevate
         ));
     }
+    page.child(el().grow(1.0)).child(
+        row().child(
+            button("settings-reset", "Reset all settings", false)
+                .on_press(|s: &mut State| s.reset_settings()),
+        ),
+    )
+}
+
+fn view_page(s: &State) -> El {
+    let v = &s.settings;
     let mut basis = row().gap(4.0);
     for (key, label, value) in [
         ("set-basis-allocated", "Allocated", Basis::Allocated),
@@ -831,105 +595,80 @@ fn settings_dialog(s: &State) -> Option<El> {
                 .on_press(move |s: &mut State| s.change_settings(|v| v.sort = value)),
         );
     }
-    body = body
-        .child(divider())
-        .child(section("View"))
-        .child(note(
-            "What Saffron starts with. The buttons in the window change it for the moment.",
-            DIM,
-        ))
-        .child(setting_switch!(
-            s,
-            "set-map",
-            "Show the map",
-            "Off leaves the whole window to the list.",
-            show_map
-        ))
+    col()
+        .child(setting_switch!(s, "set-map", "Map", "", show_map))
+        .child(setting("Map sizes", "", basis))
+        .child(setting("Map depth", "", depth))
         .child(setting_switch!(
             s,
             "set-types",
-            "Show file types",
+            "File types",
             "",
             show_types
         ))
-        .child(setting(
-            "Map sizes",
-            "Allocated is the space really used on the drive. Logical is the size of the contents.",
-            basis,
-        ))
-        .child(setting("Map depth", "", depth))
-        .child(setting("Sort folders by", "", sort));
-    if crate::state::CAN_COMPRESS {
-        let codecs: &'static [Codec] = if cfg!(windows) {
-            &Codec::WINDOWS
-        } else {
-            &Codec::BTRFS
-        };
-        let codec = if cfg!(windows) {
-            v.codec_windows
-        } else {
-            v.codec_btrfs
-        };
-        body = body
-            .child(divider())
-            .child(section("Compression"))
-            .child(setting(
-                "Strength",
-                codec_text(codec).1,
-                strengths("set", codecs, Some(codec), |s, codec| {
-                    s.change_settings(|v| v.set_codec(codec))
-                }),
-            ));
-        if cfg!(windows) {
-            body = body.child(setting_switch!(
-                s,
-                "set-games",
-                "Leave DirectStorage games alone",
-                "Compressing them can make them load slower.",
-                protect_games
-            ));
-        }
-        body = body.child(excludes_field(s));
-    }
-    let footer = row()
-        .pt(12.0)
-        .child(
-            button("settings-reset", "Reset to defaults", false)
-                .on_press(|s: &mut State| s.reset_settings()),
-        )
-        .child(
-            button("settings-about", "About Saffron", false)
-                .on_press(|s: &mut State| s.open_about()),
-        )
-        .child(el().grow(1.0))
-        .child(button("settings-done", "Done", true).on_press(|s: &mut State| s.close_settings()));
-    Some(
-        Dialog {
-            key: "settings",
-            width: 600.0,
-            icon: &icons::SETTINGS,
-            title: "Settings".into(),
-            close: State::close_settings,
-        }
-        .build(body, footer),
-    )
+        .child(setting("Sort by", "", sort))
 }
 
+fn compression_page(s: &State) -> El {
+    let (codecs, codec): (&'static [Codec], _) = if cfg!(windows) {
+        (&Codec::WINDOWS, s.settings.codec_windows)
+    } else {
+        (&Codec::BTRFS, s.settings.codec_btrfs)
+    };
+    let mut choice = row().gap(4.0);
+    for &c in codecs {
+        choice = choice.child(
+            seg_button(&format!("set-{}", c.id()), codec_text(c).0, c == codec)
+                .on_press(move |s: &mut State| s.change_settings(|v| v.set_codec(c))),
+        );
+    }
+    let mut page = col().child(setting("Method", codec_text(codec).1, choice));
+    page = page.child(if cfg!(windows) {
+        setting_switch!(
+            s,
+            "set-games",
+            "Skip DirectStorage games",
+            "They could load slower",
+            protect_games
+        )
+    } else {
+        setting_switch!(
+            s,
+            "set-new-files",
+            "Also compress files added later",
+            "In the folders you compress",
+            compress_new_files
+        )
+    });
+    page.child(excludes_field(s))
+}
+
+/// The names never compressed: a count, and the whole list once it is unfolded.
 fn excludes_field(s: &State) -> El {
     let error = s.excludes_error();
-    let hint = match &error {
-        Some(error) => note(format!("Can't be used: {error}"), DANGER),
-        None => note(
-            "File types or folder names, separated by commas. The usual ones are compressed already or change all the time.",
-            DIM,
-        ),
-    };
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(text("Never compress").font(body_style()).color(TEXT))
-        .child(hint)
-        .child(
+    let count = s
+        .excludes_edit
+        .text
+        .split([',', '\n'])
+        .filter(|p| !p.trim().is_empty())
+        .count();
+    let line = setting(
+        "Never compress",
+        &if s.excludes_open {
+            "File types or folder names, separated by commas".to_string()
+        } else {
+            format!("{count} file types and names")
+        },
+        button(
+            "set-excludes-edit",
+            if s.excludes_open { "Hide" } else { "Edit" },
+            false,
+        )
+        .on_press(|s: &mut State| s.excludes_open = !s.excludes_open),
+    );
+    let mut out = col().w_full().gap(6.0).child(line);
+    if s.excludes_open {
+        out = out.child(
             text_input(&s.excludes_edit, type_::BODY)
                 .key("set-excludes")
                 .label("Never compress")
@@ -943,17 +682,17 @@ fn excludes_field(s: &State) -> El {
                 .border(1.0, if error.is_some() { DANGER } else { BORDER })
                 .focus_border(ACCENT)
                 .on_edit(|s: &mut State| &mut s.excludes_edit),
-        )
+        );
+    }
+    if let Some(error) = error {
+        out = out.child(note(format!("Can't be used: {error}"), DANGER));
+    }
+    out
 }
-
-// ── about ───────────────────────────────────────────────────────────────────────────────
 
 const REPO_URL: &str = "https://github.com/Creative-Geek/saffron";
 
-fn about_dialog(s: &State) -> Option<El> {
-    if !s.about_open {
-        return None;
-    }
+fn about_page() -> El {
     let link = |key: &str, label: &str, url: &'static str| {
         button(key, label, false).on_press(move |s: &mut State| {
             if !crate::actions::open_with_default(url) {
@@ -961,12 +700,9 @@ fn about_dialog(s: &State) -> Option<El> {
             }
         })
     };
-    let body = col()
-        .w_full()
-        .padding(20.0)
-        .gap(12.0)
+    col()
         .items_center()
-        .child(icon(&icons::BRAND, 72.0))
+        .child(icon(&icons::BRAND, 60.0))
         .child(
             text(format!("Saffron {APP_VERSION}"))
                 .font(title_style())
@@ -974,9 +710,14 @@ fn about_dialog(s: &State) -> Option<El> {
         )
         .child(text(APP_TAGLINE).font(body_style()).color(DIM))
         .child(
+            row().pt(4.0).child(
+                button("about-updates", "Check for updates", true)
+                    .on_press(|s: &mut State| s.open_update_dialog()),
+            ),
+        )
+        .child(
             row()
-                .gap(8.0)
-                .pt(4.0)
+                .gap(6.0)
                 .child(link("about-repo", "Website", REPO_URL))
                 .child(link(
                     "about-issues",
@@ -984,7 +725,7 @@ fn about_dialog(s: &State) -> Option<El> {
                     "https://github.com/Creative-Geek/saffron/issues",
                 ))
                 .child(
-                    button("about-logs", "Log folder", false).on_press(|s: &mut State| {
+                    button("about-logs", "Logs", false).on_press(|s: &mut State| {
                         let dir = crate::logging::resolve_log_dir();
                         let _ = std::fs::create_dir_all(&dir);
                         if !crate::actions::open_folder_in_file_manager(&dir.to_string_lossy()) {
@@ -993,30 +734,12 @@ fn about_dialog(s: &State) -> Option<El> {
                     }),
                 ),
         )
-        .child(
-            paragraph(
-                "Free and open source under the MIT License. The interface is made with Rune. \
-                 File compression on Windows is adapted from Compactor by Thomas Hurst (MIT).",
-            )
-            .font(small_style()),
-        );
-    let footer = row()
-        .child(
-            button("about-updates", "Check for updates", false)
-                .on_press(|s: &mut State| s.open_update_dialog()),
-        )
         .child(el().grow(1.0))
-        .child(button("about-close", "Close", true).on_press(|s: &mut State| s.about_open = false));
-    Some(
-        Dialog {
-            key: "about",
-            width: 440.0,
-            icon: &icons::INFO,
-            title: "About Saffron".into(),
-            close: |s| s.about_open = false,
-        }
-        .build(body, footer),
-    )
+        .child(
+            text("Compression from Compactor by Thomas Hurst  ·  Made with Rune")
+                .font(small_style())
+                .color(DIM2),
+        )
 }
 
 // ── closing ─────────────────────────────────────────────────────────────────────────────
@@ -1069,13 +792,6 @@ pub fn close_dialog(s: &State) -> Option<El> {
             title: "Close Saffron".into(),
             close: State::keep_open,
         }
-        .build(body, footer),
+        .build(body, Some(footer)),
     )
-}
-
-/// An icon-only button for the window header.
-pub fn header_icon(key: &str, ic: &'static Icon, label: &'static str, active: bool) -> El {
-    button_style(el().key(key).label(label), active)
-        .px(7.0)
-        .child(icon(ic, 15.0).color(if active { Color::WHITE } else { DIM }))
 }
