@@ -2,6 +2,8 @@
 //! icons, full-width cached treemap, resizable extensions panel, status bar, context menu,
 //! properties dialog, search popup, tooltip and scanning overlay.
 
+mod dialogs;
+
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 
@@ -16,7 +18,8 @@ use saffron_engine::treemap;
 
 use crate::icons;
 use crate::state::{
-    Basis, DepthMode, FileSort, MapLabel, Row, RowKind, ScanSource, State, ViewMode, row_key,
+    Basis, CAN_COMPRESS, DepthMode, FileSort, MapLabel, Row, RowKind, ScanSource, State, ViewMode,
+    row_key,
 };
 use crate::update::{self, UpdateStatus};
 use crate::util::*;
@@ -124,6 +127,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
         if s.scanning {
             root = root.child(scanning_overlay(s));
+            root = dialogs::tasks_while_scanning(s, root);
         }
         if let Some(props) = properties_dialog(s) {
             root = root.child(props);
@@ -131,8 +135,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(del) = delete_confirm_dialog(s) {
             root = root.child(del);
         }
+        root = dialogs::overlays(s, root);
         if let Some(up) = update_dialog(s) {
             root = root.child(up);
+        }
+        if let Some(close) = dialogs::close_dialog(s) {
+            root = root.child(close);
         }
         return root;
     }
@@ -167,16 +175,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Results layout: tree + resizable extensions panel side by side on top; the treemap spans
     // the full window width below both the tree and the extensions panel.
     let main = {
-        let mut top = row()
-            .key("top-row")
-            .w_full()
-            .h(tree_h)
-            .min_h(0.0)
-            .child(tree_pane(s));
+        let mut top = row().key("top-row").w_full().min_h(0.0).child(tree_pane(s));
+        top = if s.show_map {
+            top.h(tree_h)
+        } else {
+            top.grow(1.0)
+        };
         if s.show_types {
             top = top.child(types_splitter(s)).child(types_panel(s, types_w));
         }
-        col()
+        let main = col()
             .key("main")
             .w_full()
             .grow(1.0)
@@ -186,9 +194,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.main_h = rect[3];
                 }
             })
-            .child(top)
-            .child(splitter(s))
-            .child(map_pane(s))
+            .child(top);
+        if s.show_map {
+            main.child(splitter(s)).child(map_pane(s))
+        } else {
+            main
+        }
     };
 
     root = root.child(main).child(divider()).child(footer(s));
@@ -202,6 +213,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = context_menu(s) {
         root = root.child(menu);
     }
+    root = dialogs::overlays(s, root);
     if let Some(props) = properties_dialog(s) {
         root = root.child(props);
     }
@@ -213,6 +225,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.scanning {
         root = root.child(scanning_overlay(s));
+        root = dialogs::tasks_while_scanning(s, root);
+    }
+    if let Some(close) = dialogs::close_dialog(s) {
+        root = root.child(close);
     }
     root
 }
@@ -693,6 +709,8 @@ fn header(s: &State) -> El {
             .on_submit(|s: &mut State, _tx: &mut Tx| s.search_submit());
         let types = icon_button("types-btn", &icons::TYPE_LIST, "Types", s.show_types)
             .on_press(|s: &mut State| s.toggle_types());
+        let map = icon_button("map-btn", &icons::MAP, "Map", s.show_map)
+            .on_press(|s: &mut State| s.set_show_map(!s.show_map));
         let export_csv = icon_button("export-csv-btn", &icons::SAVE, "Export CSV", false).on_press(
             |s: &mut State, tx: &mut Tx| {
                 let mut opts = FileDialogOptions::new().filter("CSV files", &["csv"]);
@@ -711,8 +729,8 @@ fn header(s: &State) -> El {
         let updates = icon_button(
             "check-updates-btn",
             &icons::UPDATE,
-            "Updates",
-            s.update_dialog_open,
+            update_label(s),
+            s.update_dialog_open || update_label(s) != "Updates",
         )
         .on_press(|s: &mut State| s.open_update_dialog());
         r = r
@@ -725,6 +743,7 @@ fn header(s: &State) -> El {
                     .truncate(),
             )
             .child(search)
+            .child(map)
             .child(types)
             .child(export_csv)
             .child(updates);
@@ -742,13 +761,32 @@ fn header(s: &State) -> El {
                 icon_button(
                     "check-updates-btn",
                     &icons::UPDATE,
-                    "Updates",
-                    s.update_dialog_open,
+                    update_label(s),
+                    s.update_dialog_open || update_label(s) != "Updates",
                 )
                 .on_press(|s: &mut State| s.open_update_dialog()),
             );
     }
-    r
+    r.child(
+        dialogs::header_icon(
+            "settings-btn",
+            &icons::SETTINGS,
+            "Settings",
+            s.settings_open,
+        )
+        .on_press(|s: &mut State| s.open_settings()),
+    )
+    .child(
+        dialogs::header_icon("about-btn", &icons::INFO, "About Saffron", s.about_open)
+            .on_press(|s: &mut State| s.open_about()),
+    )
+}
+
+fn update_label(s: &State) -> &'static str {
+    match s.update_status {
+        UpdateStatus::Available { .. } => "Update",
+        _ => "Updates",
+    }
 }
 
 fn crumbs(s: &State) -> El {
@@ -845,14 +883,16 @@ fn view_tabs(s: &State) -> El {
                 root.size
             };
             if s.view_mode == ViewMode::Files {
-                if s.file_ready && !s.file_filter.is_empty() {
+                if s.file_collecting && s.file_ready {
+                    "updating the list…".to_string()
+                } else if s.file_ready && !s.file_filter.is_empty() {
                     format!(
                         "{} of {} files · {}",
                         fmt_thousands(s.file_rows.len() as u64),
                         fmt_thousands(root.files),
                         fmt_bytes(bytes)
                     )
-                } else if s.file_collecting {
+                } else if s.file_collecting && !s.file_ready {
                     "collecting files…".to_string()
                 } else {
                     format!("{} files · {}", fmt_thousands(root.files), fmt_bytes(bytes))
@@ -1151,7 +1191,7 @@ fn file_list(s: &State) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    if s.file_collecting {
+    if s.file_collecting && !s.file_ready {
         viewport = viewport.child(
             row()
                 .key("file-loading")
@@ -1820,6 +1860,13 @@ fn map_element(s: &State) -> El {
                 .pixels(base),
         );
     }
+    if s.base.is_none() && s.map_busy() {
+        m = m.child(
+            row()
+                .absolute(8.0, 8.0)
+                .child(text("Drawing the map…").font(body_style()).color(DIM)),
+        );
+    }
     if s.map_layout_matches() {
         for l in &s.labels {
             m = m.child(map_label_el(l));
@@ -2180,29 +2227,10 @@ fn footer(s: &State) -> El {
     };
 
     let mut right = row().gap(4.0).items_center();
-    right = right.child(text("Size").font(small_style()).color(DIM));
-    right = right.child(
-        seg_button("basis-logical", "Logical", s.basis == Basis::Logical)
-            .on_press(|s: &mut State| s.set_basis(Basis::Logical)),
-    );
-    right = right.child(
-        seg_button("basis-allocated", "Allocated", s.basis == Basis::Allocated)
-            .on_press(|s: &mut State| s.set_basis(Basis::Allocated)),
-    );
-    right = right.child(el().w(10.0));
-    right = right.child(text("Map depth").font(small_style()).color(DIM));
-    for d in [
-        DepthMode::One,
-        DepthMode::Two,
-        DepthMode::Three,
-        DepthMode::Four,
-        DepthMode::All,
-    ] {
-        right = right.child(
-            seg_button(d.key(), d.label(), s.depth == d)
-                .on_press(move |s: &mut State| s.set_depth(d)),
-        );
+    if s.show_map {
+        right = map_controls(s, right);
     }
+    right = right.child(dialogs::tasks_button(s, "tasks-btn"));
 
     row()
         .key("footer")
@@ -2228,6 +2256,33 @@ fn footer(s: &State) -> El {
         )
         .child(el().grow(1.0))
         .child(right)
+}
+
+fn map_controls(s: &State, mut right: El) -> El {
+    right = right.child(text("Size").font(small_style()).color(DIM));
+    right = right.child(
+        seg_button("basis-logical", "Logical", s.basis == Basis::Logical)
+            .on_press(|s: &mut State| s.set_basis(Basis::Logical)),
+    );
+    right = right.child(
+        seg_button("basis-allocated", "Allocated", s.basis == Basis::Allocated)
+            .on_press(|s: &mut State| s.set_basis(Basis::Allocated)),
+    );
+    right = right.child(el().w(10.0));
+    right = right.child(text("Map depth").font(small_style()).color(DIM));
+    for d in [
+        DepthMode::One,
+        DepthMode::Two,
+        DepthMode::Three,
+        DepthMode::Four,
+        DepthMode::All,
+    ] {
+        right = right.child(
+            seg_button(d.key(), d.label(), s.depth == d)
+                .on_press(move |s: &mut State| s.set_depth(d)),
+        );
+    }
+    right.child(el().w(6.0))
 }
 
 fn search_popup(s: &State) -> Option<El> {
@@ -2405,8 +2460,9 @@ fn context_menu(s: &State) -> Option<El> {
 
     // 8 items (28 px) + 3 separators (9 px) + panel padding (8 px) = 259 px; a files group
     // drops Cut, Copy, Delete and one separator.
+    let can_compress = CAN_COMPRESS && !menu.group && !s.tree_imported;
     let w = 226.0;
-    let h = if menu.group { 166.0 } else { 260.0 };
+    let h = if menu.group { 166.0 } else { 260.0 } + if can_compress { 28.0 } else { 0.0 };
     let x = menu.x.min((s.win_w - w - 6.0).max(4.0)).max(4.0);
     let y = menu.y.min((s.win_h - h - 6.0).max(4.0)).max(4.0);
 
@@ -2478,13 +2534,35 @@ fn context_menu(s: &State) -> Option<El> {
             "Copy name",
             move |s, tx| s.context_copy_name(id, tx),
         ))
-        .child(context_sep())
-        .child(context_menu_row(
-            "ctx-properties",
-            &icons::INFO,
-            "Properties",
-            move |s, _tx| s.context_properties(id),
-        ));
+        .child(context_sep());
+    if can_compress {
+        panel = panel.child(match s.compress_blocker() {
+            None => context_menu_row(
+                "ctx-compress",
+                &icons::COMPRESS,
+                "Compress…",
+                move |s, _tx| s.open_compress(id),
+            ),
+            // The reason is one click away instead of a dead entry.
+            Some(_) => context_menu_row(
+                "ctx-compress",
+                &icons::COMPRESS,
+                if cfg!(windows) {
+                    "Compress… (needs NTFS)"
+                } else {
+                    "Compress… (needs btrfs)"
+                },
+                move |s, _tx| s.open_compress(id),
+            )
+            .opacity(0.5),
+        });
+    }
+    panel = panel.child(context_menu_row(
+        "ctx-properties",
+        &icons::INFO,
+        "Properties",
+        move |s, _tx| s.context_properties(id),
+    ));
     if !menu.group {
         panel = panel.child(context_sep()).child(context_menu_row(
             "ctx-delete",

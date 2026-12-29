@@ -102,6 +102,24 @@ impl Iterator for Children<'_> {
     }
 }
 
+/// What follows folder `start` in `path`, ignoring case and the kind of slash.
+fn strip_path_prefix<'a>(path: &'a str, start: &str) -> Option<&'a str> {
+    let start = start.trim_end_matches(['\\', '/']);
+    let mut rest = path.chars();
+    for want in start.chars() {
+        let got = rest.next()?;
+        let slash = |c| c == '\\' || c == '/';
+        if got != want
+            && !got.to_lowercase().eq(want.to_lowercase())
+            && !(slash(got) && slash(want))
+        {
+            return None;
+        }
+    }
+    let rest = rest.as_str();
+    (rest.is_empty() || rest.starts_with(['\\', '/'])).then_some(rest)
+}
+
 impl Tree {
     pub fn with_root(name: impl Into<Box<str>>) -> Self {
         let mut root = Node::new(name, true);
@@ -209,42 +227,28 @@ impl Tree {
     }
 
     /// Resolve a path (absolute, or relative to the root) to a node.
-    /// Matching is case-insensitive, like NTFS under Win32.
+    /// Case does not have to match, like NTFS under Win32, but an exact match wins.
     pub fn find(&self, path: &str) -> Option<u32> {
-        if let Some(found) = self.find_by_names(path) {
-            return Some(found);
-        }
-        if !self.nodes.iter().any(|n| n.path_override.is_some()) {
-            return None;
-        }
-        // Compare normalized separators so `C:\data/Proj` and `C:\data\Proj` both match a
-        // path override built with Windows backslashes (and vice versa on other hosts).
-        let target_norm = path.replace('\\', "/");
-        let target_norm = target_norm.trim_end_matches('/').to_ascii_lowercase();
-        (0..self.nodes.len() as u32).find(|&i| {
-            let p = self.path(i).replace('\\', "/");
-            p.trim_end_matches('/').to_ascii_lowercase() == target_norm
+        let root = self.node(self.root);
+        let below_root = strip_path_prefix(path, &root.name).unwrap_or(path);
+        self.descend(self.root, below_root).or_else(|| {
+            // Folders scanned together carry their own full paths.
+            (0..self.nodes.len() as u32).find_map(|i| {
+                let start = self.node(i).path_override.as_deref()?;
+                self.descend(i, strip_path_prefix(path, start)?)
+            })
         })
     }
 
-    fn find_by_names(&self, path: &str) -> Option<u32> {
-        let root_name = self
-            .node(self.root)
-            .name
-            .trim_end_matches(['\\', '/'])
-            .to_lowercase();
-        let mut rest = path.trim_end_matches(['\\', '/']);
-        if !root_name.is_empty() && rest.to_lowercase().starts_with(&root_name) {
-            rest = &rest[root_name.len()..];
-        }
-        let mut cur = self.root;
-        for part in rest
+    fn descend(&self, from: u32, path: &str) -> Option<u32> {
+        let mut cur = from;
+        for part in path
             .split(['\\', '/'])
             .filter(|p| !p.is_empty() && *p != ".")
         {
             cur = self
                 .children(cur)
-                .find(|&c| self.node(c).name.eq_ignore_ascii_case(part))
+                .find(|&c| &*self.node(c).name == part)
                 .or_else(|| {
                     let lower = part.to_lowercase();
                     self.children(cur)
@@ -287,6 +291,28 @@ impl Tree {
                 p.allocated += alloc;
                 p.files += files;
                 p.dirs += dirs + is_dir as u64;
+            }
+        }
+    }
+
+    /// Set new on-disk sizes for files and adjust the totals of the folders above them.
+    pub fn set_allocated(&mut self, updates: &[(u32, u64)]) {
+        // Folder totals are adjusted once per folder, not once per file.
+        let mut folders: HashMap<u32, i64> = HashMap::new();
+        for &(idx, allocated) in updates {
+            let Some(node) = self.nodes.get_mut(idx as usize).filter(|n| !n.is_dir) else {
+                continue;
+            };
+            let old = std::mem::replace(&mut node.allocated, allocated);
+            if node.parent != NONE {
+                *folders.entry(node.parent).or_default() += allocated as i64 - old as i64;
+            }
+        }
+        for (mut folder, change) in folders {
+            while folder != NONE {
+                let node = &mut self.nodes[folder as usize];
+                node.allocated = node.allocated.saturating_add_signed(change);
+                folder = node.parent;
             }
         }
     }
@@ -453,6 +479,30 @@ mod tests {
         assert_eq!(m.path(file), "C:\\data\\Proj\\Alpha\\a.txt");
         assert_eq!(m.find("C:\\data\\Proj/Alpha/a.txt"), Some(file));
         assert_eq!(m.find("c:/data/proj/alpha/a.txt"), Some(file));
+    }
+
+    #[test]
+    fn find_prefers_exact_case_and_needs_whole_folder_names() {
+        let mut t = Tree::with_root("/data");
+        let lower = t.push(0, Node::new("readme", false));
+        let upper = t.push(0, Node::new("README", false));
+        assert_eq!(t.find("/data/README"), Some(upper));
+        assert_eq!(t.find("/data/readme"), Some(lower));
+        assert!(t.find("/DATA/ReadMe").is_some());
+        assert_eq!(t.find("/data"), Some(0));
+        assert_eq!(t.find("/datareadme"), None);
+    }
+
+    #[test]
+    fn new_allocations_reach_every_parent() {
+        let mut t = sample();
+        let one = t.find("/a/one.txt").unwrap();
+        let two = t.find("/two.bin").unwrap();
+        t.set_allocated(&[(one, 0), (two, 8192), (999, 5), (0, 5)]);
+        let a = t.find("/a").unwrap();
+        assert_eq!(t.node(a).allocated, 0);
+        assert_eq!(t.node(0).allocated, 8192);
+        assert_eq!(t.node(0).size, 400);
     }
 
     #[test]

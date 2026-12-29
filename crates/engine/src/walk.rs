@@ -5,7 +5,8 @@
 //! allocation and path re-resolution. Subdirectories are walked in parallel with rayon.
 //!
 //! Elsewhere (and as a fallback when `statx` is unavailable) a portable `std::fs::read_dir`
-//! walker is used; on Windows it asks `GetCompressedFileSizeW` for sparse/compressed files.
+//! walker is used; on Windows it lists folders with their allocation sizes and asks
+//! `GetCompressedFileSizeW` for sparse and compressed files.
 //!
 //! Semantics (all platforms): symlinks and special files (sockets, FIFOs, devices) are skipped
 //! and occupy no space; Unix hard links are counted once (by `(dev, ino)`); `allocated` is
@@ -486,12 +487,14 @@ mod linux {
 mod portable {
     use std::fs;
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use rayon::prelude::*;
 
+    #[cfg(windows)]
+    use super::win;
     use super::{Entry, WalkOptions, WalkOutput, finish_tree, note, root_entry, take_notes};
     use crate::progress::{CancelToken, Progress};
     use crate::tree::Node;
@@ -585,6 +588,10 @@ mod portable {
         if ctx.cancel.is_cancelled() || ctx.opts.max_depth.is_some_and(|m| depth >= m) {
             return Vec::new();
         }
+        #[cfg(windows)]
+        if let Some((files, dirs)) = list_windows(ctx, dir) {
+            return with_subdirs(ctx, files, dirs, depth);
+        }
         let iter = match fs::read_dir(dir) {
             Ok(it) => it,
             Err(_) => {
@@ -651,6 +658,15 @@ mod portable {
         }
         ctx.flush(&mut tally);
 
+        with_subdirs(ctx, files, dirs, depth)
+    }
+
+    fn with_subdirs(
+        ctx: &Ctx<'_>,
+        mut files: Vec<Entry>,
+        dirs: Vec<(PathBuf, Node)>,
+        depth: usize,
+    ) -> Vec<Entry> {
         let mut out: Vec<Entry> = dirs
             .into_par_iter()
             .map(|(path, node)| {
@@ -664,6 +680,71 @@ mod portable {
             .collect();
         out.append(&mut files);
         out
+    }
+
+    /// The Windows listing with each file's allocation, which `std::fs::read_dir` leaves out.
+    /// `None` when the drive does not offer it.
+    #[cfg(windows)]
+    fn list_windows(ctx: &Ctx<'_>, dir: &Path) -> Option<(Vec<Entry>, Vec<(PathBuf, Node)>)> {
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        let mut tally = Tally::default();
+        let listed = win::list_dir(dir, |item| {
+            if ctx.cancel.is_cancelled() {
+                return false;
+            }
+            // Links are not followed and occupy no meaningful space.
+            if item.is_link {
+                return true;
+            }
+            let is_dir = item.attributes & 0x10 != 0;
+            let mut node = Node::new(item.name.to_string_lossy().into_owned(), is_dir);
+            node.modified = item.modified;
+            node.attributes = item.attributes;
+            if is_dir {
+                dirs.push((dir.join(&item.name), node));
+                tally.dirs += 1;
+            } else {
+                // Files compressed with `compact /exe` look like ordinary files, except that
+                // the listing says they occupy nothing.
+                let hidden_saving = item.allocated == 0 && item.size > 0;
+                node.size = item.size;
+                node.allocated = allocated(ctx, &node, hidden_saving, || dir.join(&item.name));
+                tally.files += 1;
+                tally.bytes += node.size;
+                tally.allocated += node.allocated;
+                files.push(Entry {
+                    node,
+                    children: Vec::new(),
+                });
+            }
+            if tally.files + tally.dirs >= 2048 {
+                ctx.flush(&mut tally);
+            }
+            true
+        });
+        if listed.is_err() && files.is_empty() && dirs.is_empty() {
+            return None;
+        }
+        if listed.is_err() {
+            ctx.bump_error();
+            note(&ctx.unreadable, || dir.to_string_lossy().into_owned());
+        }
+        ctx.flush(&mut tally);
+        Some((files, dirs))
+    }
+
+    #[cfg(windows)]
+    fn allocated(ctx: &Ctx, node: &Node, ask: bool, path: impl FnOnce() -> PathBuf) -> u64 {
+        const SPARSE: u32 = 0x200;
+        const REPARSE: u32 = 0x400;
+        const COMPRESSED: u32 = 0x800;
+        let used = if ask || node.attributes & (SPARSE | REPARSE | COMPRESSED) != 0 {
+            win::compressed_size(&path()).unwrap_or(node.size)
+        } else {
+            node.size
+        };
+        used.div_ceil(ctx.cluster) * ctx.cluster
     }
 
     #[cfg(unix)]
@@ -715,16 +796,8 @@ mod portable {
 
     #[cfg(windows)]
     fn account_file(ctx: &Ctx, node: &mut Node, meta: &fs::Metadata, path: &Path) {
-        const SPARSE: u32 = 0x200;
-        const REPARSE: u32 = 0x400;
-        const COMPRESSED: u32 = 0x800;
         node.size = meta.len();
-        node.allocated = if node.attributes & (SPARSE | REPARSE | COMPRESSED) != 0 {
-            win::compressed_size(path).unwrap_or(node.size)
-        } else {
-            node.size
-        };
-        node.allocated = node.allocated.div_ceil(ctx.cluster) * ctx.cluster;
+        node.allocated = allocated(ctx, node, false, || path.to_path_buf());
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -738,50 +811,153 @@ mod portable {
         node.size = meta.len();
         node.allocated = meta.len();
     }
+}
 
-    #[cfg(windows)]
-    mod win {
-        use std::io;
-        use std::os::windows::ffi::OsStrExt;
-        use std::path::{Component, Path};
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Component, Path};
 
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetCompressedFileSizeW, GetDiskFreeSpaceW, INVALID_FILE_SIZE,
-        };
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FileFullDirectoryInfo,
+        GetCompressedFileSizeW, GetDiskFreeSpaceW, GetFileInformationByHandleEx, INVALID_FILE_SIZE,
+    };
 
-        fn wide(p: &Path) -> Vec<u16> {
-            p.as_os_str().encode_wide().chain(Some(0)).collect()
-        }
+    pub struct DirItem {
+        pub name: OsString,
+        pub size: u64,
+        pub allocated: u64,
+        pub modified: u64,
+        pub attributes: u32,
+        /// A symbolic link, junction or mount point.
+        pub is_link: bool,
+    }
 
-        pub fn cluster_size(path: &Path) -> io::Result<u64> {
-            let root: std::path::PathBuf = path
-                .components()
-                .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-                .collect();
-            let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    /// Call `each` for every entry of a folder until it returns false.
+    pub fn list_dir(dir: &Path, mut each: impl FnMut(DirItem) -> bool) -> io::Result<()> {
+        const REPARSE_POINT: u32 = 0x400;
+        const NAME_SURROGATE: u32 = 0x2000_0000;
+        const NAME_OFFSET: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)?;
+        // u64 keeps the records aligned.
+        let mut buf = vec![0u64; 8 << 10];
+        let size = size_of_val(&buf[..]);
+        loop {
+            // SAFETY: the handle is open and buf is writable for `size` bytes.
             let ok = unsafe {
-                GetDiskFreeSpaceW(
-                    wide(&root).as_ptr(),
-                    &mut spc,
-                    &mut bps,
-                    &mut free,
-                    &mut total,
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    FileFullDirectoryInfo,
+                    buf.as_mut_ptr().cast(),
+                    size as u32,
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                return match error.raw_os_error() {
+                    Some(code) if code == ERROR_NO_MORE_FILES as i32 => Ok(()),
+                    _ => Err(error),
+                };
             }
-            Ok(spc as u64 * bps as u64)
+            let mut offset = 0usize;
+            loop {
+                if offset + size_of::<FILE_FULL_DIR_INFO>() > size {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                // SAFETY: the record lies inside buf (checked above) and is 8-byte aligned, as
+                // the system lays them out.
+                let (info, name) = unsafe {
+                    let at = buf.as_ptr().cast::<u8>().add(offset);
+                    (&*at.cast::<FILE_FULL_DIR_INFO>(), at.add(NAME_OFFSET))
+                };
+                let len = info.FileNameLength as usize;
+                if offset + NAME_OFFSET + len > size {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                // SAFETY: the name lies inside buf (checked above) and is 2-byte aligned.
+                let name = unsafe { std::slice::from_raw_parts(name.cast::<u16>(), len / 2) };
+                if name != [46] && name != [46, 46] {
+                    let link = info.FileAttributes & REPARSE_POINT != 0
+                        // For reparse points this field holds the tag.
+                        && info.EaSize & NAME_SURROGATE != 0;
+                    let more = each(DirItem {
+                        name: OsString::from_wide(name),
+                        size: info.EndOfFile as u64,
+                        allocated: info.AllocationSize as u64,
+                        modified: info.LastWriteTime as u64,
+                        attributes: info.FileAttributes,
+                        is_link: link,
+                    });
+                    if !more {
+                        return Ok(());
+                    }
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += info.NextEntryOffset as usize;
+            }
         }
+    }
 
-        pub fn compressed_size(path: &Path) -> Option<u64> {
-            let mut high = 0u32;
-            let low = unsafe { GetCompressedFileSizeW(wide(path).as_ptr(), &mut high) };
-            if low == INVALID_FILE_SIZE && io::Error::last_os_error().raw_os_error() != Some(0) {
-                return None;
-            }
-            Some(((high as u64) << 32) | low as u64)
+    /// NUL-terminated UTF-16, with the `\\?\` prefix when the path is too long for Win32.
+    pub fn wide(p: &Path) -> Vec<u16> {
+        let raw: Vec<u16> = p.as_os_str().encode_wide().collect();
+        let prefix = if raw.len() < 240 || raw.starts_with(&[92, 92, 63, 92]) {
+            ""
+        } else if raw.starts_with(&[92, 92]) {
+            r"\\?\UNC"
+        } else {
+            r"\\?\"
+        };
+        let raw = if prefix.ends_with('C') {
+            &raw[1..]
+        } else {
+            &raw[..]
+        };
+        prefix
+            .encode_utf16()
+            .chain(raw.iter().copied())
+            .chain(Some(0))
+            .collect()
+    }
+
+    pub fn cluster_size(path: &Path) -> io::Result<u64> {
+        let root: std::path::PathBuf = path
+            .components()
+            .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+            .collect();
+        let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+        let ok = unsafe {
+            GetDiskFreeSpaceW(
+                wide(&root).as_ptr(),
+                &mut spc,
+                &mut bps,
+                &mut free,
+                &mut total,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(spc as u64 * bps as u64)
+    }
+
+    pub fn compressed_size(path: &Path) -> Option<u64> {
+        let mut high = 0u32;
+        let low = unsafe { GetCompressedFileSizeW(wide(path).as_ptr(), &mut high) };
+        if low == INVALID_FILE_SIZE && io::Error::last_os_error().raw_os_error() != Some(0) {
+            return None;
+        }
+        Some(((high as u64) << 32) | low as u64)
     }
 }
 
@@ -832,6 +1008,62 @@ mod tests {
         assert_eq!(snap.allocated, r.allocated);
         // Symlink was skipped.
         assert!(out.tree.find("link.log").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_listing_matches_std() {
+        let root = temp_root("list");
+        for i in 0..700 {
+            fs::write(
+                root.join(format!("a rather long file name {i}.txt")),
+                b"12345",
+            )
+            .unwrap();
+        }
+        fs::create_dir(root.join("sub")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([root.join("junction"), root.join("sub")])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let mut seen = Vec::new();
+        win::list_dir(&root, |item| {
+            seen.push((
+                item.name,
+                item.attributes,
+                item.size,
+                item.modified,
+                item.is_link,
+            ));
+            true
+        })
+        .unwrap();
+        use std::os::windows::fs::MetadataExt;
+        let mut expected: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let m = e.metadata().unwrap();
+                let link = m.is_symlink();
+                (
+                    e.file_name(),
+                    m.file_attributes(),
+                    m.len(),
+                    m.last_write_time(),
+                    link,
+                )
+            })
+            .collect();
+        seen.sort();
+        expected.sort();
+        assert_eq!(seen, expected);
+        assert!(win::list_dir(&root.join("missing"), |_| true).is_err());
+        let out = walk(&root, &WalkOptions::default(), &CancelToken::new(), None).unwrap();
+        assert_eq!(out.tree.node(0).files, 700);
+        assert!(out.tree.find("junction").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

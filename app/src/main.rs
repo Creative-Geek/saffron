@@ -18,11 +18,13 @@ mod clipboard;
 #[allow(unsafe_code)]
 mod drives;
 mod icons;
+mod jobs;
 #[allow(unsafe_code)]
 mod logging;
 #[allow(unsafe_code)]
 mod remove;
 mod selfupdate;
+mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -58,6 +60,19 @@ fn is_headless_run() -> bool {
 }
 
 fn from_env() -> State {
+    let mut s = state_from_args();
+    // Snapshots and tests must look the same on every machine.
+    if !is_headless_run() {
+        s.settings_file = settings::settings_path();
+        if let Some(path) = &s.settings_file {
+            s.settings = settings::Settings::load(path);
+        }
+        s.apply_settings(None);
+    }
+    s
+}
+
+fn state_from_args() -> State {
     let extra = rune::extra_args().to_vec();
     let mut target: Option<String> = None;
     let mut method = saffron_engine::Method::Auto;
@@ -113,6 +128,14 @@ fn setup(s: &mut State, waker: Waker) {
         s.needs_scan = false;
         s.start_scan();
     }
+    if s.settings.check_updates && !s.headless_sync {
+        s.update_quiet = true;
+        s.start_update_check();
+    }
+}
+
+fn on_close_request(s: &mut State, _tx: &mut Tx) -> rune::CloseResponse {
+    s.close_requested()
 }
 
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
@@ -124,6 +147,16 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if s.installing.as_ref().is_some_and(|i| i.error.is_none()) {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
+    if s.jobs.is_busy() || s.needs_poll() {
+        // Counters only have to look alive; nothing waits for these wakes.
+        let watched = s.tasks_open || s.confirm_close;
+        tx.wake_after(std::time::Duration::from_millis(if watched {
+            60
+        } else {
+            300
+        }));
+    }
+    s.poll_close(tx);
     if s.anim.is_some() {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
@@ -131,23 +164,8 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if matches!(ev.key, Key::Escape) {
-        if s.update_dialog_open {
-            s.close_update_dialog();
-            return true;
-        }
-        if s.confirm_delete.is_some() {
-            s.close_delete_confirm();
-            return true;
-        }
-        if s.context_menu.is_some() {
-            s.close_context_menu();
-            return true;
-        }
-        if s.properties_node.is_some() {
-            s.close_properties();
-            return true;
-        }
+    if matches!(ev.key, Key::Escape) && s.dismiss_top() {
+        return true;
     }
     // The delete confirmation is modal: Enter confirms it, and no other key reaches the list.
     // A held or modified Enter does not count.
@@ -155,6 +173,9 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if matches!(ev.key, Key::Enter) && !tx.key_repeat() && ev.mods == Mods::NONE {
             s.confirm_delete();
         }
+        return true;
+    }
+    if s.confirm_close {
         return true;
     }
     if tx.text_focused() {
@@ -170,13 +191,12 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Enter must not open something behind a dialog or menu, or again and again when held.
     if matches!(ev.key, Key::Enter)
-        && (tx.key_repeat()
-            || s.scanning
-            || s.update_dialog_open
-            || s.picker_open
-            || s.context_menu.is_some()
-            || s.properties_node.is_some())
+        && (tx.key_repeat() || s.scanning || s.picker_open || s.context_menu.is_some())
     {
+        return true;
+    }
+    // The other dialogs have no keys of their own, and what they cover must not react.
+    if s.modal_open() {
         return true;
     }
     match &ev.key {
@@ -304,6 +324,83 @@ fn scene_updating(s: &mut State) {
         .total
         .store(3_600_000, std::sync::atomic::Ordering::Relaxed);
     s.installing = Some(state::Install::new(progress, None));
+}
+
+fn sample_items(s: &State) -> Vec<state::DeleteItem> {
+    let Some(tree) = &s.tree else {
+        return Vec::new();
+    };
+    tree.children(tree.root)
+        .filter(|&id| tree.node(id).is_dir && !tree.node(id).name.starts_with('.'))
+        .take(1)
+        .map(|node| state::DeleteItem {
+            node,
+            path: tree.path(node),
+            is_dir: true,
+        })
+        .collect()
+}
+
+/// A running, a waiting and two finished tasks.
+fn scene_tasks(s: &mut State) {
+    use jobs::{End, Job, Kind, Status, Work};
+    let items = sample_items(s);
+    let job = |kind| Job::new(kind, items.clone(), 0, Work::Delete { permanent: true });
+    let mut first = job(Kind::Compress);
+    first.progress.set_totals(90_412, 34_359_738_368);
+    first.progress.add(31_207, 12_884_901_888);
+    first.progress.add_changed(5_368_709_120);
+    first
+        .progress
+        .set_current("/home/me/.cache/uv/archive-v0/torch/lib/libtorch_cpu.so");
+    first.shown = first.progress.snapshot();
+    // The sender is kept so the scene stays "running".
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::mem::forget(tx);
+    first.status = Status::Running(rx);
+    let mut done = job(Kind::Trash);
+    done.status = Status::Ended {
+        end: End::Done,
+        text: done
+            .items
+            .first()
+            .map(|i| i.path.clone())
+            .unwrap_or_default(),
+    };
+    let mut partly = job(Kind::Delete);
+    partly.status = Status::Ended {
+        end: End::Partly,
+        text: "1,204 files deleted  ·  Could not delete \"/data/cache/lock\": Permission denied"
+            .into(),
+    };
+    for job in [first, job(Kind::Uncompress), done, partly] {
+        s.jobs.add(job);
+    }
+    s.tasks_open = true;
+}
+
+fn scene_close(s: &mut State) {
+    scene_tasks(s);
+    s.tasks_open = false;
+    s.confirm_close = true;
+}
+
+fn scene_compress(s: &mut State) {
+    let node = sample_items(s).first().map_or(0, |i| i.node);
+    s.open_compress(node);
+    s.fake_compress_backend();
+}
+
+fn scene_settings(s: &mut State) {
+    s.open_settings();
+}
+
+fn scene_about(s: &mut State) {
+    s.open_about();
+}
+
+fn scene_map_hidden(s: &mut State) {
+    s.set_show_map(false);
 }
 
 fn scene_types_hidden(s: &mut State) {
@@ -457,13 +554,15 @@ fn main() {
     // let the engine fall back from MFT to the directory walker. Headless tooling runs never
     // prompt. The elevated child carries `--elevated` so it never relaunches recursively.
     #[cfg(windows)]
-    if !is_headless_run() {
+    if !is_headless_run()
+        && settings::settings_path().is_none_or(|p| settings::Settings::load(&p).elevate)
+    {
         crate::actions::ensure_elevated_or_continue();
     }
     // Brand window/taskbar icon (Windows/Linux/macOS). The Windows .exe resource is embedded
     // by build.rs when the MSVC resource compiler is available.
     let _ = rune::set_app_icon(include_bytes!("../assets/icon-256.png"));
-    let app = rune::App::new(app_spec());
+    let app = rune::App::new(app_spec()).on_close_request(on_close_request);
     // Rune's pinned direct-DX12 backend on Windows corrupts frames on some machines
     // (`set_bind_group called before set_pipeline`). Keep Windows windows on the CPU painter
     // (the same renderer verified by our headless snapshots); `RUNE_CPU_FIRST=auto` still
@@ -497,6 +596,12 @@ fn app_spec() -> AppSpec<State> {
             ("file-view", scene_file_view),
             ("files", scene_files),
             ("root", scene_selected_root),
+            ("tasks", scene_tasks),
+            ("close", scene_close),
+            ("compress", scene_compress),
+            ("settings", scene_settings),
+            ("about", scene_about),
+            ("map-hidden", scene_map_hidden),
         ],
         setup: Some(setup),
         poll: Some(poll),

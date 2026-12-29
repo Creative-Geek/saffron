@@ -7,8 +7,18 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Move a file or folder to the OS trash/recycle bin. Returns Err with a human message on failure.
-pub fn move_to_trash(path: &str) -> Result<(), String> {
+use saffron_engine::jobs::{Control, JobProgress};
+
+/// Move a file or folder to the OS trash/recycle bin. Returns Err with a human message on failure
+/// and Ok(false) when `control` stopped it, with the entry left in place.
+///
+/// Blocks for as long as it takes, so call it from a worker thread.
+pub fn move_to_trash(
+    path: &str,
+    control: &Control,
+    progress: &JobProgress,
+) -> Result<bool, String> {
+    let _ = (control, progress);
     let p = validated_path(path)?;
     fs::symlink_metadata(&p).map_err(|e| format!("Cannot move \"{path}\" to trash: {e}"))?;
 
@@ -21,17 +31,17 @@ pub fn move_to_trash(path: &str) -> Result<(), String> {
     ))]
     {
         let data_home = freedesktop_data_home()?;
-        trash_into(&p, &data_home)
+        trash_into(&p, &data_home, control, progress)
     }
 
     #[cfg(target_os = "macos")]
     {
-        trash_macos(&p)
+        trash_macos(&p).map(|()| true)
     }
 
     #[cfg(windows)]
     {
-        trash_windows(&p)
+        trash_windows(&p).map(|()| true)
     }
 
     #[cfg(not(any(
@@ -48,16 +58,24 @@ pub fn move_to_trash(path: &str) -> Result<(), String> {
     }
 }
 
-/// Permanently delete a file or folder (no trash). Returns Err with a human message on failure.
-pub fn delete_permanently(path: &str) -> Result<(), String> {
+/// Permanently delete a file or folder (no trash). Keeps going past entries that cannot be
+/// deleted and reports them as Err; Ok(false) means `control` stopped it partway.
+pub fn delete_permanently(
+    path: &str,
+    control: &Control,
+    progress: &JobProgress,
+) -> Result<bool, String> {
     let p = validated_path(path)?;
-    let meta = fs::symlink_metadata(&p).map_err(|e| format!("Cannot access \"{path}\": {e}"))?;
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(&p)
-            .map_err(|e| format!("Could not permanently delete folder \"{path}\": {e}"))
-    } else {
-        fs::remove_file(&p)
-            .map_err(|e| format!("Could not permanently delete file or symlink \"{path}\": {e}"))
+    let report = saffron_engine::delete::delete(&p, control, progress);
+    match report.failures.first() {
+        None => Ok(report.removed),
+        Some((failed, e)) if report.failed == 1 => {
+            Err(format!("Could not delete \"{failed}\": {e}"))
+        }
+        Some((failed, e)) => Err(format!(
+            "{} entries could not be deleted. The first: \"{failed}\": {e}",
+            report.failed
+        )),
     }
 }
 
@@ -262,7 +280,12 @@ fn freedesktop_data_home() -> Result<PathBuf, String> {
     target_os = "netbsd",
     target_os = "dragonfly"
 ))]
-pub(crate) fn trash_into(path: &Path, data_home: &Path) -> Result<(), String> {
+pub(crate) fn trash_into(
+    path: &Path,
+    data_home: &Path,
+    control: &Control,
+    progress: &JobProgress,
+) -> Result<bool, String> {
     use std::fs::OpenOptions;
     use std::io::Write;
 
@@ -378,16 +401,20 @@ pub(crate) fn trash_into(path: &Path, data_home: &Path) -> Result<(), String> {
         drop(info_writer);
 
         match fs::rename(path, &dest_entry) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(true),
             // EXDEV (errno 18 on Linux and the BSDs): trash is on a different filesystem.
             Err(e) if e.raw_os_error() == Some(18) => {
-                if let Err(copy_err) = copy_entry_no_follow(path, &dest_entry) {
+                if let Err(copy_err) = copy_entry_no_follow(path, &dest_entry, control, progress) {
                     cleanup_trash_artifacts(&dest_entry, &info_path);
+                    if control.is_stopped() {
+                        return Ok(false);
+                    }
                     return Err(format!(
                         "Could not move \"{}\" to trash across filesystems: {copy_err}",
                         path.display()
                     ));
                 }
+                // The copy is complete: from here on stopping would leave two halves.
                 if let Err(remove_err) = remove_entry_no_follow(path) {
                     // Keep the completed trash copy and its info file: deleting them here could
                     // lose data if removing the original directory failed partway through.
@@ -396,7 +423,7 @@ pub(crate) fn trash_into(path: &Path, data_home: &Path) -> Result<(), String> {
                         path.display()
                     ));
                 }
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => {
                 let _ = fs::remove_file(&info_path);
@@ -492,8 +519,17 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     target_os = "netbsd",
     target_os = "dragonfly"
 ))]
-fn copy_entry_no_follow(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_entry_no_follow(
+    src: &Path,
+    dst: &Path,
+    control: &Control,
+    progress: &JobProgress,
+) -> Result<(), String> {
     use std::os::unix::fs::symlink;
+
+    if !control.checkpoint() {
+        return Err("stopped".into());
+    }
 
     let meta =
         fs::symlink_metadata(src).map_err(|e| format!("cannot read \"{}\": {e}", src.display()))?;
@@ -515,7 +551,12 @@ fn copy_entry_no_follow(src: &Path, dst: &Path) -> Result<(), String> {
         for entry in entries {
             let entry =
                 entry.map_err(|e| format!("cannot read an entry in \"{}\": {e}", src.display()))?;
-            copy_entry_no_follow(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_entry_no_follow(
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                control,
+                progress,
+            )?;
         }
         fs::set_permissions(dst, meta.permissions())
             .map_err(|e| format!("cannot preserve permissions on \"{}\": {e}", dst.display()))?;
@@ -523,7 +564,10 @@ fn copy_entry_no_follow(src: &Path, dst: &Path) -> Result<(), String> {
     }
 
     if file_type.is_file() {
-        fs::copy(src, dst).map_err(|e| format!("cannot copy \"{}\": {e}", src.display()))?;
+        progress.set_current(&src.to_string_lossy());
+        copy_file(src, dst, &meta, control, progress)
+            .map_err(|e| format!("cannot copy \"{}\": {e}", src.display()))?;
+        progress.add(1, 0);
         return Ok(());
     }
 
@@ -531,6 +575,48 @@ fn copy_entry_no_follow(src: &Path, dst: &Path) -> Result<(), String> {
         "cannot move special file \"{}\" to trash",
         src.display()
     ))
+}
+
+/// Copy one file with its permissions and dates, stopping between blocks when asked to.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn copy_file(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    control: &Control,
+    progress: &JobProgress,
+) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut from = fs::File::open(src)?;
+    let mut to = fs::File::create_new(dst)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if !control.checkpoint() {
+            return Err(std::io::Error::other("stopped"));
+        }
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        to.write_all(&buf[..n])?;
+        progress.add(0, n as u64);
+    }
+    let mut times = fs::FileTimes::new();
+    if let Ok(t) = meta.modified() {
+        times = times.set_modified(t);
+    }
+    if let Ok(t) = meta.accessed() {
+        times = times.set_accessed(t);
+    }
+    let _ = to.set_times(times);
+    to.set_permissions(meta.permissions())
 }
 
 /// Remove an entry without following symlinks.
@@ -684,16 +770,22 @@ fn applescript_string(value: &str) -> String {
 #[cfg(windows)]
 fn trash_windows(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
     };
 
     let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
     from.push(0);
     from.push(0); // SHFILEOPSTRUCTW requires a double-NUL-terminated string.
 
-    let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    // Windows deletes what does not fit in the Recycle Bin; the last flag makes it ask first.
+    let flags =
+        (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING)
+            as u16;
     let mut op = SHFILEOPSTRUCTW {
         hwnd: std::ptr::null_mut(),
         wFunc: FO_DELETE,
@@ -704,7 +796,12 @@ fn trash_windows(path: &Path) -> Result<(), String> {
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: std::ptr::null(),
     };
+    // Shell extensions called along the way expect COM on this thread.
+    let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     let result = unsafe { SHFileOperationW(&mut op) };
+    if com >= 0 {
+        unsafe { CoUninitialize() };
+    }
     if result != 0 {
         return Err(format!(
             "Could not move \"{}\" to the Recycle Bin (Windows error {result})",
@@ -768,13 +865,13 @@ mod tests {
         let temp = TempDir::new("delete");
         let file = temp.path().join("file.txt");
         fs::write(&file, b"data").unwrap();
-        delete_permanently(path_str(&file)).unwrap();
+        delete_permanently(path_str(&file), &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&file).is_err());
 
         let dir = temp.path().join("folder");
         fs::create_dir_all(dir.join("nested")).unwrap();
         fs::write(dir.join("nested").join("child.txt"), b"child").unwrap();
-        delete_permanently(path_str(&dir)).unwrap();
+        delete_permanently(path_str(&dir), &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&dir).is_err());
     }
 
@@ -783,19 +880,21 @@ mod tests {
         let temp = TempDir::new("bad");
         let missing = temp.path().join("missing");
 
-        assert!(delete_permanently("").is_err());
-        assert!(delete_permanently("   ").is_err());
-        assert!(move_to_trash("").is_err());
-        assert!(move_to_trash("   ").is_err());
-        assert!(delete_permanently(path_str(&missing)).is_err());
-        assert!(move_to_trash(path_str(&missing)).is_err());
-        assert!(delete_permanently("/").is_err());
-        assert!(move_to_trash("/").is_err());
+        assert!(delete_permanently("", &Control::new(), &JobProgress::new()).is_err());
+        assert!(delete_permanently("   ", &Control::new(), &JobProgress::new()).is_err());
+        assert!(move_to_trash("", &Control::new(), &JobProgress::new()).is_err());
+        assert!(move_to_trash("   ", &Control::new(), &JobProgress::new()).is_err());
+        assert!(
+            delete_permanently(path_str(&missing), &Control::new(), &JobProgress::new()).is_err()
+        );
+        assert!(move_to_trash(path_str(&missing), &Control::new(), &JobProgress::new()).is_err());
+        assert!(delete_permanently("/", &Control::new(), &JobProgress::new()).is_err());
+        assert!(move_to_trash("/", &Control::new(), &JobProgress::new()).is_err());
 
         #[cfg(windows)]
         {
-            assert!(delete_permanently("C:\\").is_err());
-            assert!(move_to_trash("C:\\").is_err());
+            assert!(delete_permanently("C:\\", &Control::new(), &JobProgress::new()).is_err());
+            assert!(move_to_trash("C:\\", &Control::new(), &JobProgress::new()).is_err());
         }
     }
 
@@ -813,7 +912,7 @@ mod tests {
         let link = temp.path().join("link");
         symlink(&target, &link).unwrap();
 
-        delete_permanently(path_str(&link)).unwrap();
+        delete_permanently(path_str(&link), &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(fs::symlink_metadata(&target).unwrap().is_dir());
         assert_eq!(fs::read(&kept).unwrap(), b"keep");
@@ -841,7 +940,7 @@ mod tests {
         let source = temp.path().join("café 100% done.txt");
         fs::write(&source, b"payload").unwrap();
 
-        trash_into(&source, &data_home).unwrap();
+        trash_into(&source, &data_home, &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&source).is_err());
 
         let trashed = data_home
@@ -892,7 +991,7 @@ mod tests {
         let source = temp.path().join("folder");
         fs::create_dir_all(source.join("nested")).unwrap();
         fs::write(source.join("nested").join("child.txt"), b"child").unwrap();
-        trash_into(&source, &data_home).unwrap();
+        trash_into(&source, &data_home, &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&source).is_err());
         assert_eq!(
             fs::read(files_dir.join("folder").join("nested").join("child.txt")).unwrap(),
@@ -902,7 +1001,7 @@ mod tests {
 
         fs::create_dir(&source).unwrap();
         fs::write(source.join("second.txt"), b"second").unwrap();
-        trash_into(&source, &data_home).unwrap();
+        trash_into(&source, &data_home, &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&source).is_err());
         assert_eq!(
             fs::read(files_dir.join("folder.2").join("second.txt")).unwrap(),
@@ -916,7 +1015,7 @@ mod tests {
         assert!(info_dir.join("folder.trashinfo").is_file());
 
         fs::write(&source, b"third").unwrap();
-        trash_into(&source, &data_home).unwrap();
+        trash_into(&source, &data_home, &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&source).is_err());
         assert_eq!(fs::read(files_dir.join("folder.3")).unwrap(), b"third");
         assert!(info_dir.join("folder.3.trashinfo").is_file());
@@ -935,7 +1034,7 @@ mod tests {
         let link = temp.path().join("link.txt");
         symlink(&target, &link).unwrap();
 
-        trash_into(&link, &data_home).unwrap();
+        trash_into(&link, &data_home, &Control::new(), &JobProgress::new()).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"real data");
 
@@ -960,7 +1059,7 @@ mod tests {
         fs::create_dir_all(&data_home).unwrap();
 
         // data_home is an ancestor of data_home/Trash.
-        assert!(trash_into(&data_home, &data_home).is_err());
+        assert!(trash_into(&data_home, &data_home, &Control::new(), &JobProgress::new()).is_err());
         assert!(fs::symlink_metadata(&data_home).unwrap().is_dir());
 
         let trash_dir = data_home.join("Trash");
@@ -970,10 +1069,26 @@ mod tests {
         fs::write(&marker, b"marker").unwrap();
 
         // The Trash directory itself, its files subdirectory, and a root all fail.
-        assert!(trash_into(&trash_dir, &data_home).is_err());
+        assert!(trash_into(&trash_dir, &data_home, &Control::new(), &JobProgress::new()).is_err());
         assert!(fs::symlink_metadata(&trash_dir).unwrap().is_dir());
-        assert!(trash_into(&trash_dir.join("files"), &data_home).is_err());
+        assert!(
+            trash_into(
+                &trash_dir.join("files"),
+                &data_home,
+                &Control::new(),
+                &JobProgress::new()
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&marker).unwrap(), b"marker");
-        assert!(trash_into(Path::new("/"), &data_home).is_err());
+        assert!(
+            trash_into(
+                Path::new("/"),
+                &data_home,
+                &Control::new(),
+                &JobProgress::new()
+            )
+            .is_err()
+        );
     }
 }

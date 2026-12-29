@@ -101,6 +101,7 @@ fn merge_extensions(records: Vec<RecordInfo>, max_record: u64) -> Vec<RecordInfo
         let base = &mut bases[i as usize];
         base.names.extend(ext.names);
         base.allocated += ext.allocated;
+        base.wof |= ext.wof;
         if base.data_size.is_none() {
             base.data_size = ext.data_size;
         }
@@ -155,6 +156,12 @@ pub fn build_tree(
                 } else {
                     0
                 };
+            if rec.wof {
+                // Windows hides how it stores these files and shows them as ordinary ones.
+                const SPARSE: u32 = 0x200;
+                const REPARSE_POINT: u32 = 0x400;
+                node.attributes &= !(SPARSE | REPARSE_POINT);
+            }
             node.link_count = link_count;
             if i == 0 || links == HardLinks::CountEach {
                 node.size = if rec.is_dir {

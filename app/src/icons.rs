@@ -200,6 +200,48 @@ pub static UPDATE: Icon = Icon {
     body: r##"<path d="M13.2 8.2a5.2 5.2 0 1 1-1.6-4.1" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M12.1 1.8v3.2H8.9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 5.7v4.9M6 8.8l2 1.9 2-1.9" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>"##,
 };
 
+pub static TASKS: Icon = Icon {
+    name: "tasks",
+    view: 16.0,
+    body: r##"<rect x="2" y="2.6" width="12" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="2" y="8.8" width="12" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4.6 4.9h.01M4.6 11.1h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M7.6 4.9h3.8M7.6 11.1h3.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>"##,
+};
+
+pub static MAP: Icon = Icon {
+    name: "map",
+    view: 16.0,
+    body: r##"<rect x="2" y="2.5" width="12" height="11" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8.6 2.5v11M8.6 7.6H14M2 9.6h6.6" fill="none" stroke="currentColor" stroke-width="1.1"/>"##,
+};
+
+pub static SETTINGS: Icon = Icon {
+    name: "settings",
+    view: 16.0,
+    body: r##"<path d="M2.2 4.4h5.6M11.6 4.4h2.2M2.2 11.6h2.2M8.2 11.6h5.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="9.7" cy="4.4" r="1.8" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="6.3" cy="11.6" r="1.8" fill="none" stroke="currentColor" stroke-width="1.2"/>"##,
+};
+
+pub static COMPRESS: Icon = Icon {
+    name: "compress",
+    view: 16.0,
+    body: r##"<path d="M8 1.8v4M6 4l2 2 2-2M8 14.2v-4M6 12l2-2 2 2M2.6 8h10.8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
+
+pub static PAUSE: Icon = Icon {
+    name: "pause",
+    view: 16.0,
+    body: r##"<path d="M5.6 3.6v8.8M10.4 3.6v8.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##,
+};
+
+pub static PLAY: Icon = Icon {
+    name: "play",
+    view: 16.0,
+    body: r##"<path d="M5 3.4l7.2 4.6L5 12.6z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>"##,
+};
+
+pub static STOP: Icon = Icon {
+    name: "stop",
+    view: 16.0,
+    body: r##"<rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor"/>"##,
+};
+
 pub static CHECK: Icon = Icon {
     name: "check",
     view: 16.0,

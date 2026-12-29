@@ -1,5 +1,7 @@
 //! Application state: scan lifecycle, tree rows, treemap cache, extensions, search, splitter.
 
+mod ops;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -7,6 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use rune::{Pixels, TextEdit, Waker};
 use saffron_engine::treemap::{self, Tile};
 use saffron_engine::{
@@ -16,9 +19,13 @@ use saffron_engine::{
 };
 
 use crate::drives::{self, DiskInfo, DriveEntry};
+use crate::jobs::{Jobs, Poll, Task, drop_later};
 use crate::selfupdate;
+use crate::settings::Settings;
 use crate::update::{self, ReleaseInfo, UpdateStatus};
 use crate::util::*;
+
+pub use ops::{CAN_COMPRESS, CompressDialog};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Basis {
@@ -268,6 +275,25 @@ impl Install {
     }
 }
 
+/// The File View list for one filter and sort order.
+struct FileList {
+    all: Arc<Vec<u32>>,
+    rows: Vec<u32>,
+    filter: String,
+}
+
+/// A finished treemap for one window size.
+struct MapView {
+    w: f32,
+    h: f32,
+    tiles: Vec<Tile>,
+    tile_of_node: Vec<u32>,
+    labels: Vec<MapLabel>,
+    raster: treemap::Raster,
+    layout_ms: f64,
+    raster_ms: f64,
+}
+
 pub struct State {
     // target + scan lifecycle
     pub target: PathBuf,
@@ -327,6 +353,7 @@ pub struct State {
     pub map_layout_w: f32,
     pub map_layout_h: f32,
     pub map_dirty: bool,
+    map_task: Option<Task<MapView>>,
     pub map_layout_ms: f64,
     pub map_raster_ms: f64,
     pub tiles: Vec<Tile>,
@@ -350,6 +377,7 @@ pub struct State {
     pub types_w: f32,
     pub types_drag_start_w: f32,
     pub show_types: bool,
+    pub show_map: bool,
 
     // context menu / properties / delete confirmation / status notice
     pub context_menu: Option<ContextMenu>,
@@ -384,11 +412,13 @@ pub struct State {
     pub view_mode: ViewMode,
     pub file_sort: FileSort,
     pub file_sort_desc: bool,
-    pub all_files: Vec<u32>,
+    pub all_files: Arc<Vec<u32>>,
     pub file_rows: Vec<u32>,
     pub file_ready: bool,
+    /// The list is being collected, filtered or sorted; `file_rows` is the previous one.
     pub file_collecting: bool,
-    pub file_rx: Option<mpsc::Receiver<(u64, Vec<u32>)>>,
+    file_task: Option<Task<Option<FileList>>>,
+    file_cancel: CancelToken,
     pub file_filter: String,
     pub file_cursor: Option<usize>,
 
@@ -398,6 +428,33 @@ pub struct State {
     pub update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
     /// An in-app update being downloaded, or the reason it failed.
     pub installing: Option<Install>,
+    /// The check runs by itself at startup, so only a new version is worth mentioning.
+    pub update_quiet: bool,
+
+    // tasks
+    pub jobs: Jobs,
+    pub tasks_open: bool,
+    pub compress_dialog: Option<CompressDialog>,
+    compress_support: Option<Result<saffron_engine::compress::Backend, String>>,
+    support_task: Option<Task<Result<saffron_engine::compress::Backend, String>>>,
+    /// Searches for entries that a partly finished delete did remove, by scan.
+    gone_tasks: Vec<(u64, Task<Vec<u32>>)>,
+    /// Paths of deletes that ended while a scan was running.
+    gone_while_scanning: Vec<String>,
+    /// On-disk sizes measured by a compress task, waiting to go into the tree of that scan.
+    new_sizes: Vec<(u64, Vec<(u32, u64)>)>,
+    /// The user wants to close the window while tasks run.
+    pub confirm_close: bool,
+    /// Tasks were told to stop; the window closes after the last one.
+    pub closing: bool,
+
+    // settings and about
+    pub settings: Settings,
+    /// `None` keeps the settings in memory only (tests, snapshots).
+    pub settings_file: Option<PathBuf>,
+    pub settings_open: bool,
+    pub excludes_edit: TextEdit,
+    pub about_open: bool,
 }
 
 impl State {
@@ -464,6 +521,7 @@ impl State {
             map_layout_w: 0.0,
             map_layout_h: 0.0,
             map_dirty: true,
+            map_task: None,
             map_layout_ms: 0.0,
             map_raster_ms: 0.0,
             tiles: Vec::new(),
@@ -485,6 +543,7 @@ impl State {
             types_w: TYPES_W,
             types_drag_start_w: TYPES_W,
             show_types: true,
+            show_map: true,
             context_menu: None,
             properties_node: None,
             confirm_delete: None,
@@ -509,17 +568,34 @@ impl State {
             view_mode: ViewMode::Tree,
             file_sort: FileSort::Size,
             file_sort_desc: true,
-            all_files: Vec::new(),
+            all_files: Arc::default(),
             file_rows: Vec::new(),
             file_ready: false,
             file_collecting: false,
-            file_rx: None,
+            file_task: None,
+            file_cancel: CancelToken::new(),
             file_filter: String::new(),
             file_cursor: None,
             update_status: UpdateStatus::Idle,
             update_dialog_open: false,
             update_rx: None,
             installing: None,
+            update_quiet: false,
+            jobs: Jobs::default(),
+            tasks_open: false,
+            compress_dialog: None,
+            compress_support: None,
+            support_task: None,
+            gone_tasks: Vec::new(),
+            gone_while_scanning: Vec::new(),
+            new_sizes: Vec::new(),
+            confirm_close: false,
+            closing: false,
+            settings: Settings::default(),
+            settings_file: None,
+            settings_open: false,
+            excludes_edit: TextEdit::new(""),
+            about_open: false,
         }
     }
 
@@ -562,7 +638,11 @@ impl State {
     /// Open the Check for Updates dialog; starts a background check if idle or after an error.
     pub fn open_update_dialog(&mut self) {
         self.update_dialog_open = true;
+        self.update_quiet = false;
         self.confirm_delete = None;
+        self.compress_dialog = None;
+        self.about_open = false;
+        self.close_settings();
         self.picker_open = false;
         self.context_menu = None;
         if matches!(
@@ -582,6 +662,9 @@ impl State {
             return;
         }
         let tag = latest.clone();
+        if self.update_blocked() {
+            return;
+        }
         let progress = selfupdate::Progress::default();
         let (tx, rx) = mpsc::channel();
         self.installing = Some(Install::new(progress.clone(), Some(rx)));
@@ -672,6 +755,19 @@ impl State {
             "INFO",
             &format!("update check result: {:?}", self.update_status),
         );
+        if std::mem::take(&mut self.update_quiet) {
+            match &self.update_status {
+                UpdateStatus::Available { latest, .. } => {
+                    let version = update::version_display(latest);
+                    self.toast = Some((
+                        format!("Saffron {version} is available. Click Update to get it."),
+                        self.now + 10.0,
+                    ));
+                }
+                UpdateStatus::Error(_) => self.update_status = UpdateStatus::Idle,
+                _ => {}
+            }
+        }
     }
 
     /// Open the release page (or the releases list) in the default browser.
@@ -851,11 +947,11 @@ impl State {
         self.export_rx = None;
         self.start_source = None;
         self.progress = None;
-        self.tree = None;
-        self.base = None;
-        self.tiles.clear();
-        self.tile_of_node.clear();
-        self.labels.clear();
+        self.compress_dialog = None;
+        if let Some(tree) = self.tree.take() {
+            drop_later(tree);
+        }
+        self.clear_map();
         self.rows.clear();
         self.expanded.clear();
         self.files_open.clear();
@@ -1000,7 +1096,9 @@ impl State {
             }
         });
         self.scanning = true;
+        self.gone_while_scanning.clear();
         self.confirm_delete = None;
+        self.compress_dialog = None;
         self.context_menu = None;
         self.scan_error = None;
         self.progress_snapshot = progress.snapshot();
@@ -1050,8 +1148,13 @@ impl State {
         self.anchor = None;
         self.selected_group = false;
         self.generation = self.generation.wrapping_add(1);
+        self.compress_dialog = None;
+        // The old map points into the old tree.
+        self.clear_map();
         let tree = Arc::new(scan.tree);
-        self.tree = Some(tree.clone());
+        if let Some(old) = self.tree.replace(tree.clone()) {
+            drop_later(old);
+        }
         let root_node = tree.node(tree.root);
         crate::logging::log_line(
             "INFO",
@@ -1094,11 +1197,12 @@ impl State {
         self.view_mode = ViewMode::Tree;
         self.file_sort = FileSort::Size;
         self.file_sort_desc = true;
-        self.all_files.clear();
+        self.all_files = Arc::default();
         self.file_rows.clear();
         self.file_ready = false;
         self.file_collecting = false;
-        self.file_rx = None;
+        self.file_cancel.cancel();
+        self.file_task = None;
         self.file_filter.clear();
         self.file_cursor = None;
         self.rebuild_rows();
@@ -1110,6 +1214,9 @@ impl State {
         self.schedule_extensions(self.cur_folder);
         self.map_dirty = true;
         self.rebuild_map_if_ready();
+        self.check_compress_support();
+        let gone = std::mem::take(&mut self.gone_while_scanning);
+        self.check_gone(gone);
     }
 
     /// Poll background scan/extension/search work and timers. Returns true when another frame
@@ -1129,6 +1236,8 @@ impl State {
         if self.poll_install() {
             changed = true;
         }
+        changed |= self.poll_compress();
+        changed |= self.poll_jobs();
 
         if let Some(a) = &mut self.anim {
             let start = *a.started.get_or_insert(now);
@@ -1256,25 +1365,34 @@ impl State {
             }
         }
 
-        // Flat File View: wait for the background file collection before applying filters.
-        if let Some(rx) = self.file_rx.take() {
-            match rx.try_recv() {
-                Ok((generation, files)) => {
-                    if generation == self.generation {
-                        self.all_files = files;
-                        self.file_ready = true;
-                        self.file_collecting = false;
-                        if self.view_mode == ViewMode::Files {
-                            self.refilter_files();
-                        }
-                        changed = true;
+        // File View list and treemap from their workers.
+        if let Some(task) = &self.file_task {
+            match task.poll() {
+                Poll::Pending => {}
+                Poll::Ready(list) => {
+                    self.file_task = None;
+                    if let Some(list) = list {
+                        self.apply_file_list(list);
                     }
+                    changed = true;
                 }
-                Err(TryRecvError::Empty) => {
-                    self.file_rx = Some(rx);
-                }
-                Err(TryRecvError::Disconnected) => {
+                Poll::Lost => {
+                    self.file_task = None;
                     self.file_collecting = false;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(task) = &self.map_task {
+            match task.poll() {
+                Poll::Pending => {}
+                Poll::Ready(map) => {
+                    self.map_task = None;
+                    self.apply_map(map);
+                    changed = true;
+                }
+                Poll::Lost => {
+                    self.map_task = None;
                     changed = true;
                 }
             }
@@ -1292,9 +1410,7 @@ impl State {
                 if let Some(c) = &self.search_cancel {
                     c.cancel();
                 }
-                if self.file_ready {
-                    self.search_due = Some(now + SEARCH_DEBOUNCE);
-                }
+                self.search_due = Some(now + SEARCH_DEBOUNCE);
             } else if q.chars().count() < SEARCH_MIN_LEN {
                 self.search_open = false;
                 self.search_pending = false;
@@ -1314,7 +1430,7 @@ impl State {
                 self.search_due = None;
                 let q = self.search.text.trim().to_string();
                 if self.view_mode == ViewMode::Files {
-                    self.refilter_files();
+                    self.refresh_files();
                     changed = true;
                 } else if q.chars().count() >= SEARCH_MIN_LEN {
                     self.start_search_now(q);
@@ -1364,14 +1480,8 @@ impl State {
         }
 
         // Treemap rebuild (size changes are also handled directly in on_layout).
-        if self.map_dirty
-            && !self.dragging_split
-            && self.tree.is_some()
-            && self.map_w > 4.0
-            && self.map_h > 4.0
-        {
-            self.rebuild_map();
-            changed = true;
+        if self.map_dirty && !self.dragging_split {
+            self.rebuild_map_if_ready();
         }
         changed || want_frame
     }
@@ -1381,7 +1491,7 @@ impl State {
         self.search_due = None;
         if self.view_mode == ViewMode::Files {
             self.search_open = false;
-            self.refilter_files();
+            self.refresh_files();
             return;
         }
         let q = self.last_query.clone();
@@ -1488,105 +1598,56 @@ impl State {
                 self.sync_cursor();
             }
             ViewMode::Files => {
-                self.ensure_files();
-                self.refilter_files();
+                // A list still being made is for an older filter or order.
+                let stale = self.file_filter != self.search.text.trim();
+                if !self.file_ready || self.file_task.is_some() || stale {
+                    self.refresh_files();
+                } else {
+                    self.last_query = self.file_filter.clone();
+                    self.sync_file_cursor();
+                }
             }
         }
     }
 
-    fn ensure_files(&mut self) {
-        if self.file_ready || self.file_collecting {
-            return;
-        }
+    /// Work out the File View list for the current filter text and sort order. With millions of
+    /// files that takes seconds, so the window does it on a worker and keeps showing the old list.
+    fn refresh_files(&mut self) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        if self.headless_sync {
-            self.all_files = collect_file_ids(&tree);
-            self.file_ready = true;
-            self.file_collecting = false;
-            return;
-        }
-        let waker = self.waker.clone();
-        let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        self.file_rx = Some(rx);
-        self.file_collecting = true;
-        self.file_rows.clear();
-        self.file_ready = false;
-        std::thread::spawn(move || {
-            let files = collect_file_ids(&tree);
-            let _ = tx.send((generation, files));
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    /// Rebuild `file_rows` from the cached file list using the current search/filter text
-    /// and File View sort order.
-    pub fn refilter_files(&mut self) {
-        let Some(tree) = self.tree.clone() else {
-            self.file_rows.clear();
-            self.file_filter.clear();
-            self.file_cursor = None;
-            return;
-        };
-        self.ensure_files();
         let query = self.search.text.trim().to_string();
-        self.file_filter = query.clone();
-        if !self.file_ready {
-            self.file_rows.clear();
-            self.file_cursor = None;
+        self.last_query = query.clone();
+        self.file_cancel.cancel();
+        self.file_cancel = CancelToken::new();
+        let cancel = self.file_cancel.clone();
+        let all = self.file_ready.then(|| self.all_files.clone());
+        let (key, desc) = (self.file_sort, self.file_sort_desc);
+        let work = move || build_file_list(&tree, all, query, key, desc, &cancel);
+        if self.headless_sync {
+            if let Some(list) = work() {
+                self.apply_file_list(list);
+            }
             return;
         }
-        let mut rows: Vec<u32> = if query.is_empty() {
-            self.all_files.clone()
-        } else if query.is_ascii() {
-            let needle = query.as_bytes();
-            self.all_files
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    let n = tree.node(id);
-                    if contains_ascii_ci(n.name.as_bytes(), needle) {
-                        return true;
-                    }
-                    let parent = n.parent;
-                    if parent != NONE {
-                        contains_ascii_ci(tree.path(parent).as_bytes(), needle)
-                    } else {
-                        false
-                    }
-                })
-                .collect()
-        } else {
-            let needle = query.to_lowercase();
-            self.all_files
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    let n = tree.node(id);
-                    if n.name.to_lowercase().contains(&needle) {
-                        return true;
-                    }
-                    let parent = n.parent;
-                    if parent != NONE {
-                        tree.path(parent).to_lowercase().contains(&needle)
-                    } else {
-                        false
-                    }
-                })
-                .collect()
-        };
-        self.sort_file_rows(&tree, &mut rows);
-        self.file_rows = rows;
-        if let Some(multi) = &mut self.multi {
-            let visible: HashSet<u32> = self.file_rows.iter().copied().collect();
-            multi.retain(|id| visible.contains(id));
+        self.file_collecting = true;
+        self.file_task = Some(Task::spawn(self.waker.clone(), work));
+    }
+
+    fn apply_file_list(&mut self, list: FileList) {
+        self.all_files = list.all;
+        drop_later(std::mem::replace(&mut self.file_rows, list.rows));
+        self.file_filter = list.filter;
+        self.file_ready = true;
+        self.file_collecting = false;
+        if self.view_mode != ViewMode::Files {
+            return;
+        }
+        if let (Some(multi), Some(tree)) = (&mut self.multi, &self.tree) {
+            let needle = Needle::new(&self.file_filter);
+            multi.retain(|&id| needle.matches(tree, id));
         }
         self.sync_file_cursor();
-        self.last_query = query;
     }
 
     pub fn set_file_sort(&mut self, key: FileSort) {
@@ -1596,32 +1657,7 @@ impl State {
             self.file_sort = key;
             self.file_sort_desc = key != FileSort::Name;
         }
-        if let Some(tree) = self.tree.clone()
-            && self.file_ready
-        {
-            let mut rows = std::mem::take(&mut self.file_rows);
-            self.sort_file_rows(&tree, &mut rows);
-            self.file_rows = rows;
-            self.sync_file_cursor();
-        }
-    }
-
-    fn sort_file_rows(&self, tree: &Tree, rows: &mut [u32]) {
-        let key = self.file_sort;
-        let desc = self.file_sort_desc;
-        rows.sort_unstable_by(|&a, &b| {
-            let na = tree.node(a);
-            let nb = tree.node(b);
-            let ord = match key {
-                FileSort::Name => na.name.cmp(&nb.name),
-                FileSort::Size => na.size.cmp(&nb.size),
-                FileSort::Allocated => na.allocated.cmp(&nb.allocated),
-                FileSort::Modified => na.modified.cmp(&nb.modified),
-            };
-            let ord = if desc { ord.reverse() } else { ord };
-            ord.then_with(|| na.name.cmp(&nb.name))
-                .then_with(|| a.cmp(&b))
-        });
+        self.refresh_files();
     }
 
     pub fn sync_file_cursor(&mut self) {
@@ -2573,7 +2609,7 @@ impl State {
             return false;
         };
         // Both are drawn over the confirmation, so Enter would confirm something unseen.
-        if self.scanning || self.update_dialog_open {
+        if self.scanning || self.update_dialog_open || self.confirm_close {
             return false;
         }
         if node == tree.root {
@@ -2594,6 +2630,7 @@ impl State {
         }
         self.context_menu = None;
         self.properties_node = None;
+        self.compress_dialog = None;
         self.confirm_delete = Some(DeleteConfirm {
             more: Vec::new(),
             node,
@@ -2607,68 +2644,6 @@ impl State {
 
     pub fn close_delete_confirm(&mut self) {
         self.confirm_delete = None;
-    }
-
-    pub fn confirm_delete(&mut self) {
-        let Some(c) = self.confirm_delete.take() else {
-            return;
-        };
-        let mut items = vec![DeleteItem {
-            node: c.node,
-            path: c.path.clone(),
-            is_dir: c.is_dir,
-        }];
-        items.extend(c.more);
-        let total = items.len();
-        let mut done = Vec::new();
-        let mut error = None;
-        for item in items {
-            let res = if c.permanent {
-                crate::remove::delete_permanently(&item.path)
-            } else {
-                crate::remove::move_to_trash(&item.path)
-            };
-            match res {
-                Ok(()) => {
-                    crate::logging::log_line(
-                        "INFO",
-                        &format!("delete ok: path={} permanent={}", item.path, c.permanent),
-                    );
-                    done.push(item);
-                }
-                Err(e) => {
-                    crate::logging::log_line(
-                        "ERROR",
-                        &format!("delete failed: path={} error={e}", item.path),
-                    );
-                    error.get_or_insert(e);
-                }
-            }
-        }
-        // Mark entries deleted in place instead of rescanning the disk: the tree rows are
-        // crossed out and their treemap tiles turn red until Scan refreshes.
-        self.deleted.extend(done.iter().map(|item| item.node));
-        if !done.is_empty() {
-            self.refresh_map_marks();
-        }
-        let action = if c.permanent {
-            "Deleted".to_string()
-        } else {
-            format!("Moved to {}", trash_label())
-        };
-        let (message, secs) = match error {
-            Some(e) if total == 1 => (format!("Delete failed: {e}"), 4.5),
-            Some(e) => (
-                format!("{action}: {} of {total} items. Failed: {e}", done.len()),
-                8.0,
-            ),
-            None if total == 1 => (format!("{action}: {} — press Scan to refresh", c.path), 5.0),
-            None => (
-                format!("{action}: {total} items — press Scan to refresh"),
-                5.0,
-            ),
-        };
-        self.toast = Some((message, self.now + secs));
     }
 
     /// True when `node` or any of its ancestors has been marked deleted since the last scan.
@@ -2685,6 +2660,11 @@ impl State {
         let Some(tree) = self.tree.clone() else {
             return;
         };
+        if self.map_task.is_some() || !self.show_map {
+            // The map being drawn does not know about the change yet.
+            self.map_dirty = true;
+            return;
+        }
         if self.tiles.is_empty() || !self.map_layout_matches() {
             return;
         }
@@ -2750,58 +2730,58 @@ impl State {
     }
 
     pub fn rebuild_map_if_ready(&mut self) {
-        if self.tree.is_some() && self.map_w > 4.0 && self.map_h > 4.0 && self.map_dirty {
+        let visible = self.show_map && self.map_w > 4.0 && self.map_h > 4.0;
+        // One map at a time: a change meanwhile leaves it dirty, and `tick` draws it again.
+        if self.tree.is_some() && visible && self.map_dirty && self.map_task.is_none() {
             self.rebuild_map();
         }
+    }
+
+    /// Forget the treemap of a scan that is going away.
+    fn clear_map(&mut self) {
+        self.map_task = None;
+        self.base = None;
+        self.tiles.clear();
+        self.tile_of_node = Vec::new();
+        self.labels.clear();
+        self.hover_tile = None;
+        self.sel_tile = None;
+        self.map_layout_w = 0.0;
+        self.map_layout_h = 0.0;
+        self.map_dirty = true;
+    }
+
+    /// Whether a new treemap is being drawn.
+    pub fn map_busy(&self) -> bool {
+        self.map_task.is_some()
     }
 
     fn rebuild_map(&mut self) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        let opts = LayoutOptions {
-            allocated: self.basis == Basis::Allocated,
-            max_depth: self.depth.max_depth(),
-            min_size: 0.6,
-            padding: 1.5,
-            cap: 200_000,
-        };
-        let t0 = Instant::now();
-        let tiles = treemap::layout(
-            &tree,
-            tree.root,
-            self.map_w as f64,
-            self.map_h as f64,
-            &opts,
-        );
-        let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let t1 = Instant::now();
-        let raster = treemap::rasterize_marked(
-            &tree,
-            &tiles,
-            self.map_w as f64,
-            self.map_h as f64,
-            RASTER_SCALE,
-            &|node| node_deleted(&tree, &self.deleted, node),
-        );
-        let raster_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        let pixels = Pixels::new();
-        pixels.set(raster.width_px, raster.height_px, raster.rgba);
-
-        let mut tile_of_node = vec![NONE; tree.nodes.len()];
-        for (i, t) in tiles.iter().enumerate() {
-            tile_of_node[t.node as usize] = i as u32;
-        }
-        let labels = build_labels(&tree, &tiles, self.basis);
-        self.tiles = tiles;
-        self.tile_of_node = tile_of_node;
-        self.labels = labels;
-        self.base = Some(pixels);
-        self.map_layout_w = self.map_w;
-        self.map_layout_h = self.map_h;
-        self.map_layout_ms = layout_ms;
-        self.map_raster_ms = raster_ms;
         self.map_dirty = false;
+        let (w, h, basis, depth) = (self.map_w, self.map_h, self.basis, self.depth);
+        let deleted = self.deleted.clone();
+        let work = move || build_map(&tree, w, h, basis, depth, &deleted);
+        if self.headless_sync {
+            self.apply_map(work());
+        } else {
+            self.map_task = Some(Task::spawn(self.waker.clone(), work));
+        }
+    }
+
+    fn apply_map(&mut self, map: MapView) {
+        let pixels = Pixels::new();
+        pixels.set(map.raster.width_px, map.raster.height_px, map.raster.rgba);
+        self.tiles = map.tiles;
+        self.tile_of_node = map.tile_of_node;
+        self.labels = map.labels;
+        self.base = Some(pixels);
+        self.map_layout_w = map.w;
+        self.map_layout_h = map.h;
+        self.map_layout_ms = map.layout_ms;
+        self.map_raster_ms = map.raster_ms;
         self.hover_tile = None;
         self.sel_tile = self.tile_for_node(self.selected);
         if self.hover_demo {
@@ -2979,6 +2959,108 @@ impl State {
         }
         parts.join("  ·  ")
     }
+}
+
+/// Lay out and draw the treemap.
+fn build_map(
+    tree: &Tree,
+    w: f32,
+    h: f32,
+    basis: Basis,
+    depth: DepthMode,
+    deleted: &HashSet<u32>,
+) -> MapView {
+    let opts = LayoutOptions {
+        allocated: basis == Basis::Allocated,
+        max_depth: depth.max_depth(),
+        min_size: 0.6,
+        padding: 1.5,
+        cap: 200_000,
+    };
+    let (fw, fh) = (f64::from(w), f64::from(h));
+    let t0 = Instant::now();
+    let tiles = treemap::layout(tree, tree.root, fw, fh, &opts);
+    let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let raster = treemap::rasterize_marked(tree, &tiles, fw, fh, RASTER_SCALE, &|node| {
+        node_deleted(tree, deleted, node)
+    });
+    let raster_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let mut tile_of_node = vec![NONE; tree.nodes.len()];
+    for (i, t) in tiles.iter().enumerate() {
+        tile_of_node[t.node as usize] = i as u32;
+    }
+    MapView {
+        w,
+        h,
+        labels: build_labels(tree, &tiles, basis),
+        tiles,
+        tile_of_node,
+        raster,
+        layout_ms,
+        raster_ms,
+    }
+}
+
+/// File View filter text, matched without regard to case against names and folders.
+struct Needle(String);
+
+impl Needle {
+    fn new(query: &str) -> Self {
+        Needle(query.to_lowercase())
+    }
+
+    fn found_in(&self, text: &str) -> bool {
+        if self.0.is_ascii() {
+            contains_ascii_ci(text.as_bytes(), self.0.as_bytes())
+        } else {
+            text.to_lowercase().contains(&self.0)
+        }
+    }
+
+    fn matches(&self, tree: &Tree, id: u32) -> bool {
+        let n = tree.node(id);
+        self.0.is_empty()
+            || self.found_in(&n.name)
+            || (n.parent != NONE && self.found_in(&tree.path(n.parent)))
+    }
+}
+
+/// `None` when cancelled because a newer list is wanted.
+fn build_file_list(
+    tree: &Tree,
+    all: Option<Arc<Vec<u32>>>,
+    filter: String,
+    key: FileSort,
+    desc: bool,
+    cancel: &CancelToken,
+) -> Option<FileList> {
+    let all = all.unwrap_or_else(|| Arc::new(collect_file_ids(tree)));
+    let needle = Needle::new(&filter);
+    let mut rows: Vec<u32> = if filter.is_empty() {
+        all.to_vec()
+    } else {
+        all.par_iter()
+            .copied()
+            .filter(|&id| !cancel.is_cancelled() && needle.matches(tree, id))
+            .collect()
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    rows.par_sort_unstable_by(|&a, &b| {
+        let (na, nb) = (tree.node(a), tree.node(b));
+        let ord = match key {
+            FileSort::Name => na.name.cmp(&nb.name),
+            FileSort::Size => na.size.cmp(&nb.size),
+            FileSort::Allocated => na.allocated.cmp(&nb.allocated),
+            FileSort::Modified => na.modified.cmp(&nb.modified),
+        };
+        let ord = if desc { ord.reverse() } else { ord };
+        ord.then_with(|| na.name.cmp(&nb.name))
+            .then_with(|| a.cmp(&b))
+    });
+    (!cancel.is_cancelled()).then_some(FileList { all, rows, filter })
 }
 
 fn compare_nodes_for_sort(tree: &Tree, a: u32, b: u32, key: SortKey) -> Ordering {

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Compress folders in place:** right-click a file, folder or selection and choose **Compress…**. Files keep working as before and take less space. It suits things that rarely change, such as package caches, tools and games. The dialog shows how many files it covers and the likely saving before anything is touched, and the same dialog uncompresses.
+  - **Windows (NTFS):** the same compression as `compact /exe`, with four strengths.
+  - **Linux (btrfs):** LZO or ZSTD. Uncompressing needs Linux 6.17 or later. Other Linux file systems can't compress single files, so the entry is greyed out there.
+  - Files that are in use, read-only, already compressed or that wouldn't shrink are left alone, as are Windows' own folders and games that use DirectStorage.
+- **Tasks:** deleting and compressing now run in the background. The button in the lower right shows progress, with pause and stop. Closing the window while a task runs asks first.
+- **Better permanent delete:** it carries on past files that can't be deleted and tells you which one failed, instead of stopping at the first.
+- **Recycle Bin:** Windows now asks before permanently deleting something too big for the Recycle Bin. It used to happen silently.
+- **Large scans stay responsive:** filtering and sorting the File View and drawing the map no longer freeze the window.
+- **Settings:** check for updates at startup (off by default), ask for administrator rights, show or hide the map and the file types, map sizes and depth, sorting, compression strength and what never to compress.
+- **Map button:** hides the map to give the list the whole window.
+- **About** window with links and the log folder.
+- **Fixed:** folder scans on Windows ignored the space saved by files compressed with `compact /exe`. Scans of whole drives were already right.
+
 ## v1.4.0
 
 **Saffron v1.4.0**

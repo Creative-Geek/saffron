@@ -5,11 +5,16 @@
 //! sparse / compressed accounting, queries, search, extension aggregation and squarified
 //! treemap layout. No GUI framework types live here.
 
+pub mod compress;
 pub mod csv;
+pub mod delete;
 pub mod disk;
+pub mod jobs;
 pub mod ntfs;
 pub mod progress;
 pub mod query;
+#[cfg(test)]
+mod testutil;
 pub mod tree;
 pub mod treemap;
 pub mod walk;

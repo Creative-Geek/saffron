@@ -1390,7 +1390,7 @@ fn delete_key_confirmations_cite_full_path_and_delete_after_confirm() {
         rt.state
             .toast
             .as_ref()
-            .is_some_and(|t| t.0.starts_with("Deleted:") && t.0.contains("press Scan to refresh"))
+            .is_some_and(|t| t.0.starts_with("Deleted ") && t.0.contains("press Scan to refresh"))
     );
     let tree_marked = rt.state.tree.clone().unwrap();
     assert!(
@@ -2315,4 +2315,514 @@ fn packaged_update_installs_by_patch_and_in_full_and_rejects_tampering() {
     fs::write(&exe, &old).unwrap();
     crate::selfupdate::install(&exe, &new).unwrap();
     assert!(read(exe) == new);
+}
+
+/// 7.4 million files, like a large real drive.
+fn huge_tree() -> Tree {
+    let mut tree = Tree::with_root("/huge");
+    let mut x = 1u64;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for a in 0..40 {
+        let a = tree.push(0, Node::new(format!("top{a}"), true));
+        for b in 0..60 {
+            let b = tree.push(a, Node::new(format!("mid{b}"), true));
+            for c in 0..140 {
+                let c = tree.push(b, Node::new(format!("dir{c}"), true));
+                for f in 0..22 {
+                    let mut n =
+                        Node::new(format!("file-{f}-{:x}.ext{}", rnd() % 99999, f % 9), false);
+                    n.size = rnd() % (1 << (10 + rnd() % 14));
+                    n.allocated = n.size.div_ceil(4096) * 4096;
+                    n.modified = rnd() % 1000 + 133_000_000_000_000_000;
+                    tree.push(c, n);
+                }
+            }
+        }
+    }
+    tree.compute_totals();
+    tree
+}
+
+/// Longest time the window would stand still, and how long until the result is there.
+#[test]
+#[ignore = "needs 4 GB of memory; run with --release"]
+fn huge_tree_never_blocks_the_window() {
+    let mut worst = 0.0f64;
+    let mut time = |name: &str, s: &mut State, f: &mut dyn FnMut(&mut State)| {
+        let start = Instant::now();
+        f(s);
+        let mut blocked = start.elapsed();
+        while s.file_collecting || s.map_busy() || s.map_dirty || s.needs_poll() || s.jobs.is_busy()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            let t = Instant::now();
+            s.tick(start.elapsed().as_secs_f64());
+            blocked = blocked.max(t.elapsed());
+        }
+        let blocked = blocked.as_secs_f64() * 1000.0;
+        println!(
+            "{name}: window blocked {blocked:.0} ms, done after {:.0} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        worst = worst.max(blocked);
+    };
+    let scan = |tree| saffron_engine::Scan {
+        tree,
+        method: saffron_engine::MethodUsed::Walk,
+        elapsed: Duration::ZERO,
+        errors: 0,
+        unreadable: Vec::new(),
+        skipped_mounts: Vec::new(),
+        cancelled: false,
+        fallback_reason: None,
+        mft: None,
+    };
+    let mut s = State::from_tree("/huge".into(), Tree::with_root("/x"), true);
+    s.headless_sync = false;
+    let mut tree = Some(scan(huge_tree()));
+    time("first scan", &mut s, &mut |s| {
+        s.apply_scan(tree.take().unwrap())
+    });
+    println!("{} nodes", s.tree.as_ref().unwrap().len());
+    time("map size", &mut s, &mut |s| s.set_basis(Basis::Logical));
+    time("file view open", &mut s, &mut |s| {
+        s.set_view_mode(ViewMode::Files)
+    });
+    time("file sort by name", &mut s, &mut |s| {
+        s.set_file_sort(FileSort::Name)
+    });
+    time("file filter", &mut s, &mut |s| {
+        s.search.replace_text("ff");
+        s.search_submit();
+    });
+    time("mark deleted", &mut s, &mut |s| {
+        s.deleted.insert(1);
+        s.refresh_map_marks();
+    });
+    let mut tree = Some(scan(huge_tree()));
+    time("scan again", &mut s, &mut |s| {
+        s.apply_scan(tree.take().unwrap())
+    });
+    let updates: Vec<(u32, u64)> = {
+        let tree = s.tree.as_ref().unwrap();
+        let files = (0..tree.len() as u32).filter(|&i| !tree.node(i).is_dir);
+        files.take(1_000_000).map(|i| (i, 0)).collect()
+    };
+    let mut updates = Some(updates);
+    time("sizes after compressing 1M files", &mut s, &mut |s| {
+        s.new_sizes_for_test(updates.take().unwrap())
+    });
+    time("compress whole scan dialog", &mut s, &mut |s| {
+        s.open_compress(0);
+        s.fake_compress_backend();
+    });
+    assert!(worst < 400.0, "blocked for {worst:.0} ms");
+}
+
+// ── tasks, compression, settings, closing ───────────────────────────────────────────────
+
+/// Run frames until `done`, like the window does while workers are busy.
+fn wait_until(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
+    let start = Instant::now();
+    while !done(&rt.state) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out: {what}"
+        );
+        rt.frame(DT);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rt.frame(DT);
+}
+
+fn click(rt: &mut Runtime<State>, key: &str) {
+    assert!(has_key(rt, key), "missing {key}");
+    click_with(rt, key, Mods::NONE);
+    rt.frame(DT);
+}
+
+fn node(rt: &Runtime<State>, name: &str) -> u32 {
+    let tree = rt.state.tree.as_ref().unwrap();
+    tree.find(&format!("{}/{name}", tree.path(tree.root)))
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// Folders `one` and `two` with 300 files each.
+fn make_busy_dir() -> TempDir {
+    let dir = TempDir::new("busy");
+    for name in ["one", "two"] {
+        let sub = dir.path().join(name).join("deep");
+        fs::create_dir_all(&sub).unwrap();
+        for i in 0..300 {
+            fs::write(sub.join(format!("{i}.txt")), vec![b'a'; 6000]).unwrap();
+        }
+    }
+    dir
+}
+
+#[test]
+fn deleting_runs_as_a_task_that_can_be_paused_and_stopped() {
+    let dir = make_busy_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    rt.state.headless_sync = false;
+    let one = node(&rt, "one");
+    let two = node(&rt, "two");
+
+    assert!(rt.state.request_delete_node(one, true));
+    rt.state.confirm_delete();
+    let id = rt.state.jobs.list[0].id;
+    rt.state.toggle_pause(id);
+    wait_until(&mut rt, "pause or end", |s| {
+        !s.jobs.is_busy() || s.jobs.list[0].control.phase() == saffron_engine::jobs::Phase::Paused
+    });
+    // The same files cannot be given to a second task, and other files wait their turn.
+    if rt.state.jobs.is_busy() {
+        let deep = node(&rt, "one/deep");
+        assert!(rt.state.request_delete_node(deep, true));
+        rt.state.confirm_delete();
+        assert_eq!(rt.state.jobs.list.len(), 1);
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("Wait for this task")
+        );
+        assert!(rt.state.request_delete_node(two, true));
+        rt.state.confirm_delete();
+        assert_eq!(rt.state.jobs.list.len(), 2);
+        assert!(!rt.state.jobs.list[1].is_running());
+        assert_eq!(
+            fs::read_dir(dir.path().join("two/deep")).unwrap().count(),
+            300
+        );
+        rt.state.stop_job(id);
+        wait_until(&mut rt, "both end", |s| !s.jobs.is_busy());
+        wait_until(&mut rt, "second result", |s| s.is_deleted(two));
+        assert!(!dir.path().join("two").exists());
+    }
+    // Whatever was stopped partway: the marks match the disk.
+    let path = dir.path().join("one/deep");
+    let left = fs::read_dir(&path).map_or(0, |d| d.count());
+    wait_until(&mut rt, "marks", |s| {
+        let tree = s.tree.as_ref().unwrap();
+        let deep = tree.children(one).next().unwrap();
+        tree.children(deep).filter(|&f| !s.is_deleted(f)).count() == left
+    });
+}
+
+#[test]
+fn a_task_from_an_older_scan_marks_the_new_one() {
+    let dir = make_busy_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    rt.state.headless_sync = false;
+    let one = node(&rt, "one");
+    assert!(rt.state.request_delete_node(one, true));
+    rt.state.confirm_delete();
+    rt.state.jobs.list[0].generation = rt.state.generation.wrapping_sub(1);
+    wait_until(&mut rt, "mark by path", |s| s.is_deleted(one));
+}
+
+#[test]
+fn closing_with_a_running_task_asks_first() {
+    let dir = make_busy_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    assert_eq!(rt.state.close_requested(), rune::CloseResponse::Close);
+
+    rt.state.headless_sync = false;
+    let one = node(&rt, "one");
+    assert!(rt.state.request_delete_node(one, true));
+    // Paused before it starts, so it is certainly unfinished.
+    let c = rt.state.confirm_delete.clone().unwrap();
+    let item = crate::state::DeleteItem {
+        node: c.node,
+        path: c.path,
+        is_dir: true,
+    };
+    rt.state.confirm_delete = None;
+    let job = crate::jobs::Job::new(
+        crate::jobs::Kind::Delete,
+        vec![item],
+        rt.state.generation,
+        crate::jobs::Work::Delete { permanent: true },
+    );
+    job.control.pause();
+    rt.state.jobs.add(job);
+    pump(&mut rt, 2);
+    rt.update(|s, _| assert_eq!(s.close_requested(), rune::CloseResponse::Defer));
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "close-dialog"));
+    // Keys must not reach the list behind the question.
+    key(&mut rt, Key::Delete);
+    assert!(rt.state.confirm_delete.is_none());
+    key(&mut rt, Key::Escape);
+    assert!(!rt.state.confirm_close);
+    assert!(rt.state.jobs.is_busy());
+
+    rt.update(|s, _| assert_eq!(s.close_requested(), rune::CloseResponse::Defer));
+    pump(&mut rt, 2);
+    click(&mut rt, "close-stop");
+    wait_until(&mut rt, "tasks stop", |s| !s.jobs.is_busy());
+    assert_eq!(
+        fs::read_dir(dir.path().join("one/deep")).unwrap().count(),
+        300
+    );
+    assert!(!rt.state.confirm_close);
+}
+
+#[test]
+fn a_dying_worker_is_reported_instead_of_running_forever() {
+    let task = crate::jobs::Task::spawn(None, || -> u32 { std::panic::panic_any("test") });
+    let start = Instant::now();
+    loop {
+        match task.poll() {
+            crate::jobs::Poll::Lost => break,
+            crate::jobs::Poll::Ready(_) => panic!("no value expected"),
+            crate::jobs::Poll::Pending => assert!(start.elapsed() < Duration::from_secs(5)),
+        }
+    }
+}
+
+#[test]
+fn the_task_list_opens_from_the_corner_and_leaves_the_window_usable() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let alpha = node(&rt, "Alpha");
+    assert!(rt.state.request_delete_node(alpha, true));
+    rt.state.confirm_delete();
+    pump(&mut rt, 2);
+    assert!(rt.state.is_deleted(alpha));
+    assert!(!rt.state.tasks_open);
+    click(&mut rt, "tasks-btn");
+    assert!(has_key(&rt, "tasks-panel"));
+    let beta = node(&rt, "Beta");
+    click(&mut rt, &format!("row-d-{beta}"));
+    assert_eq!(rt.state.selected, beta);
+    click(&mut rt, "tasks-clear");
+    assert!(rt.state.jobs.list.is_empty());
+    key(&mut rt, Key::Escape);
+    assert!(!rt.state.tasks_open);
+}
+
+#[test]
+fn compress_dialog_counts_files_and_runs_a_task() {
+    let dir = make_busy_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let one = node(&rt, "one");
+    rt.update(|s, _| s.open_context_menu(one, 100.0, 100.0));
+    pump(&mut rt, 2);
+    if !crate::state::CAN_COMPRESS {
+        assert!(!has_key(&rt, "ctx-compress"));
+        return;
+    }
+    click(&mut rt, "ctx-compress");
+    assert!(has_key(&rt, "compress-dialog"));
+    let real = rt.state.compress_dialog.as_ref().unwrap().backend.clone();
+    if real.as_ref().unwrap().is_err() {
+        assert!(has_key(&rt, "compress-start-off"));
+        rt.update(|s, _| s.fake_compress_backend());
+        pump(&mut rt, 2);
+    }
+    let d = rt.state.compress_dialog.as_ref().unwrap();
+    let plan = d.plan.as_ref().unwrap();
+    assert_eq!((plan.file_count(), plan.bytes), (300, 1_800_000));
+    let guess = d.estimate.unwrap().unwrap();
+    assert!(guess.saving > 1_500_000, "{guess:?}");
+
+    // Run it on a worker, like the window does.
+    rt.state.headless_sync = false;
+    click(&mut rt, "compress-start");
+    assert!(rt.state.compress_dialog.is_none());
+    assert!(rt.state.tasks_open);
+    wait_until(&mut rt, "compress", |s| !s.jobs.is_busy());
+    let job = &rt.state.jobs.list[0];
+    println!("{}: {}", job.title(), job.detail());
+    if real.unwrap().is_ok() && cfg!(windows) {
+        assert!(job.detail().contains("300 files compressed"));
+        wait_until(&mut rt, "new sizes", |s| {
+            s.tree.as_ref().unwrap().node(one).allocated < 1_300_000
+        });
+    } else if cfg!(target_os = "linux") {
+        assert!(!job.detail().is_empty());
+    }
+}
+
+#[test]
+fn settings_apply_at_once_and_are_saved() {
+    let dir = make_sample_dir();
+    let store = TempDir::new("settings");
+    let mut rt = runtime(state_from_dir(dir.path()));
+    let file = store.path().join("settings.json");
+    rt.state.settings_file = Some(file.clone());
+    settle_map(&mut rt);
+    click(&mut rt, "settings-btn");
+    assert!(has_key(&rt, "settings-dialog"));
+    click(&mut rt, "set-map");
+    assert!(!rt.state.show_map);
+    assert!(!has_key(&rt, "treemap"));
+    click(&mut rt, "set-map");
+    pump(&mut rt, 3);
+    assert!(has_key(&rt, "treemap") && rt.state.map_layout_matches());
+    click(&mut rt, "set-basis-logical");
+    assert_eq!(rt.state.basis, Basis::Logical);
+    assert_eq!(crate::settings::Settings::load(&file).basis, Basis::Logical);
+
+    // A list that makes no sense is not saved.
+    let before = rt.state.settings.excludes.clone();
+    rt.update(|s, _| s.excludes_edit.replace_text("*.zip, [oops"));
+    pump(&mut rt, 1);
+    key(&mut rt, Key::Escape);
+    assert!(!rt.state.settings_open);
+    assert_eq!(rt.state.settings.excludes, before);
+    rt.update(|s, _| {
+        s.open_settings();
+        s.excludes_edit.replace_text("*.zip, node_modules");
+    });
+    pump(&mut rt, 2);
+    click(&mut rt, "settings-done");
+    assert_eq!(
+        crate::settings::Settings::load(&file).excludes,
+        "*.zip, node_modules"
+    );
+    rt.state.reset_settings();
+    assert_eq!(rt.state.basis, Basis::Allocated);
+}
+
+#[test]
+fn file_view_sorts_and_the_map_draws_on_workers() {
+    let mut rt = runtime(State::from_tree("/big".into(), big_tree(), true));
+    settle_map(&mut rt);
+    rt.state.headless_sync = false;
+    rt.state.set_view_mode(ViewMode::Files);
+    assert!(rt.state.file_collecting && !rt.state.file_ready);
+    wait_until(&mut rt, "file list", |s| s.file_ready && !s.file_collecting);
+    let first = rt.state.file_rows[0];
+    // Sorting again keeps the old list on screen until the new one is there; only the last
+    // request counts.
+    rt.state.set_file_sort(FileSort::Name);
+    assert_eq!(rt.state.file_rows[0], first);
+    rt.state.set_file_sort(FileSort::Modified);
+    rt.state.set_file_sort(FileSort::Name);
+    wait_until(&mut rt, "sorted list", |s| !s.file_collecting);
+    let tree = rt.state.tree.clone().unwrap();
+    assert!(
+        rt.state
+            .file_rows
+            .windows(2)
+            .all(|w| tree.node(w[0]).name <= tree.node(w[1]).name)
+    );
+    rt.state.set_basis(Basis::Logical);
+    rt.state.set_depth(DepthMode::One);
+    wait_until(&mut rt, "map", |s| !s.map_dirty && !s.map_busy());
+    // Going back to the start and scanning drops results of the old scan.
+    rt.state.set_file_sort(FileSort::Size);
+    rt.state.set_depth(DepthMode::All);
+    rt.state.return_to_start();
+    pump(&mut rt, 5);
+    assert!(rt.state.tiles.is_empty());
+}
+
+/// A delete task of something that does not exist, paused before it starts.
+fn waiting_task(s: &mut State) -> saffron_engine::jobs::Control {
+    let item = crate::state::DeleteItem {
+        node: 0,
+        path: "/nowhere/at/all".into(),
+        is_dir: true,
+    };
+    let work = crate::jobs::Work::Delete { permanent: true };
+    let job = crate::jobs::Job::new(crate::jobs::Kind::Delete, vec![item], 0, work);
+    job.control.pause();
+    let control = job.control.clone();
+    s.jobs.add(job);
+    control
+}
+
+#[test]
+fn tasks_and_the_scan_can_both_be_stopped_while_scanning() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    rt.state.headless_sync = false;
+    let control = waiting_task(&mut rt.state);
+    rt.state.tasks_open = false;
+    let scan = saffron_engine::CancelToken::new();
+    rt.update(|s, _| {
+        s.scanning = true;
+        s.cancel = Some(scan.clone());
+    });
+    pump(&mut rt, 2);
+    click(&mut rt, "tasks-btn-scanning");
+    assert!(has_key(&rt, "tasks-panel"));
+    let stop = format!("task-stop-{}", rt.state.jobs.list[0].id);
+    click(&mut rt, &stop);
+    assert!(control.is_stopped());
+    // The cover holding the button must not swallow clicks on the scan's own Cancel.
+    assert!(!scan.is_cancelled());
+    click(&mut rt, "cancel-scan");
+    assert!(scan.is_cancelled());
+}
+
+#[test]
+fn a_delete_that_ends_during_a_scan_stays_gone() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    let alpha = node(&rt, "Alpha");
+    // This scan still saw Alpha.
+    let path = fs::canonicalize(dir.path()).unwrap();
+    let early = saffron_engine::scan(path, &ScanOptions::default()).unwrap();
+    assert!(rt.state.request_delete_node(alpha, true));
+    rt.state.headless_sync = false;
+    rt.state.scanning = true;
+    rt.state.confirm_delete();
+    wait_until(&mut rt, "delete", |s| !s.jobs.is_busy());
+    rt.update(|s, _| s.apply_scan(early));
+    pump(&mut rt, 3);
+    let alpha = node(&rt, "Alpha");
+    wait_until(&mut rt, "Alpha marked as gone", |s| s.is_deleted(alpha));
+}
+
+#[test]
+fn changing_a_setting_keeps_what_the_window_buttons_chose() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    settle_map(&mut rt);
+    rt.state.set_show_map(false);
+    rt.state.set_basis(Basis::Logical);
+    rt.state.change_settings(|s| s.show_types = !s.show_types);
+    assert!(!rt.state.show_map);
+    assert_eq!(rt.state.basis, Basis::Logical);
+}
+
+#[test]
+fn many_selected_files_are_compared_with_running_tasks_quickly() {
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    waiting_task(&mut rt.state);
+    let item = &mut rt.state.jobs.list[0].items;
+    let like = item[0].clone();
+    *item = (0..20_000)
+        .map(|i| {
+            let mut x = like.clone();
+            x.path = format!("/a/{i}/file");
+            x
+        })
+        .collect();
+    let new: Vec<String> = (0..20_000).map(|i| format!("/b/{i}/file")).collect();
+    let start = Instant::now();
+    assert!(rt.state.jobs.conflict(new.iter().map(|s| &**s)).is_none());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(rt.state.jobs.conflict(["/a/77"]).is_some());
+    assert!(rt.state.jobs.conflict(["/a/77/file/x"]).is_some());
+    assert!(rt.state.jobs.conflict(["/a/7777777"]).is_none());
 }

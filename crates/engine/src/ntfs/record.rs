@@ -95,6 +95,8 @@ pub struct RecordInfo {
     /// `$STANDARD_INFORMATION` Win32 attributes.
     pub attributes: Option<u32>,
     pub has_attribute_list: bool,
+    /// Compressed with `compact /exe`: the content is in a `WofCompressedData` stream.
+    pub wof: bool,
 }
 
 #[inline]
@@ -207,6 +209,8 @@ pub fn attributes(buf: &[u8]) -> impl Iterator<Item = Attribute<'_>> {
     })
 }
 
+const WOF_STREAM: &str = "WofCompressedData";
+
 /// Parse an already fixed-up FILE record. Returns `None` for records not in use.
 pub fn parse_record(buf: &[u8], record: u64, cluster_size: u64) -> Option<RecordInfo> {
     let flags = u16_at(buf, 0x16)?;
@@ -241,6 +245,8 @@ pub fn parse_record(buf: &[u8], record: u64, cluster_size: u64) -> Option<Record
                     } else if attr.starting_vcn() == 0 {
                         info.data_size = Some(attr.data_size());
                     }
+                } else if attr.name_len == WOF_STREAM.len() as u8 && attr.name() == WOF_STREAM {
+                    info.wof = true;
                 }
                 // Named streams (ADS, WofCompressedData, ...) occupy disk too.
                 info.allocated += attr.on_disk_size(cluster_size);
@@ -489,6 +495,28 @@ mod tests {
         let info = parse_record(&rec, 7, 4096).unwrap();
         assert_eq!(info.data_size, Some((1 << 30) - 7));
         assert_eq!(info.allocated, 8192 + 4096);
+    }
+
+    #[test]
+    fn files_compressed_by_windows_are_recognised() {
+        let mut rec = RecordBuilder::new(1)
+            .std_info(1, 0x620)
+            .file_name(5, NAMESPACE_WIN32, "tool.exe")
+            .non_resident(ATTR_DATA, "", 0, 65536, 60000, Some(0), &[0x01, 0x10])
+            .non_resident(
+                ATTR_DATA,
+                "WofCompressedData",
+                0,
+                8192,
+                8000,
+                None,
+                &[0x11, 0x02, 0x20],
+            )
+            .build();
+        apply_fixups(&mut rec).unwrap();
+        let info = parse_record(&rec, 7, 4096).unwrap();
+        assert!(info.wof);
+        assert_eq!((info.data_size, info.allocated), (Some(60000), 8192));
     }
 
     #[test]
