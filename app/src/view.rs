@@ -2724,6 +2724,10 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
             format!("Move these {count} items to the {trash}{contents}?")
         };
     }
+    if c.allowed == Some(false) {
+        title = "Can't delete".to_string();
+        message = "You can only read here. The server does not allow deleting.".to_string();
+    }
     let ic = if c.is_dir {
         &icons::FOLDER
     } else {
@@ -2815,7 +2819,8 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .child(text(message).font(body_style()).color(TEXT))
         .child(path_box);
     let warning = match (c.allowed, c.network) {
-        (Some(false), _) => "You can only read here. The server does not let you delete this.",
+        // Said above.
+        (Some(false), _) => "",
         (None, _) => "Asking the server…",
         (_, true) => "Network drives have no Recycle Bin. This cannot be undone.",
         _ if c.permanent => "This cannot be undone.",

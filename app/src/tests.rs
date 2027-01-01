@@ -3062,7 +3062,7 @@ fn deleting_on_a_network_drive_waits_for_the_server() {
     for allowed in [None, Some(false)] {
         rt.update(move |s, _| s.confirm_delete.as_mut().unwrap().allowed = allowed);
         pump(&mut rt, 2);
-        assert!(has_key(&rt, "delete-warning"));
+        assert_eq!(has_key(&rt, "delete-warning"), allowed.is_none());
         assert!(!has_key(&rt, "delete-confirm"));
         rt.update(|s, _| s.confirm_delete());
         assert!(rt.state.confirm_delete.is_some());
