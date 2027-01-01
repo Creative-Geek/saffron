@@ -16,6 +16,7 @@ use rune::{
 use saffron_engine::SortKey;
 use saffron_engine::treemap;
 
+use crate::drives::Space;
 use crate::icons;
 use crate::state::{
     CAN_COMPRESS, FLY_SECS, FileSort, MapLabel, Row, RowKind, ScanSource, SettingsTab, State,
@@ -263,14 +264,23 @@ fn flight(s: &State) -> Option<El> {
     )
 }
 
-/// The name of the icon button the pointer rests on.
+/// The name of the icon button the pointer rests on, or why a menu entry is greyed out.
 fn tip(s: &State) -> Option<El> {
-    let (key, label, _) = s.tip.filter(|_| s.tip_shown)?;
-    let side = if key == "tasks-btn" {
-        Side::Top
-    } else {
-        Side::Bottom
-    };
+    let (key, mut label, _) = s.tip.filter(|_| s.tip_shown)?;
+    let mut side = Side::Bottom;
+    if key == "tasks-btn" {
+        side = Side::Top;
+    } else if key == "ctx-compress" {
+        // Why this entry is greyed out, next to the menu, on the side with room for it.
+        let menu = s.context_menu?;
+        label = s.compress_blocker()?;
+        let room = s.win_w - menu.x - CONTEXT_W - 12.0;
+        side = if room > label.chars().count() as f32 * 7.0 + 18.0 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+    }
     Some(
         el().key("tip")
             .anchored(key, side, Align::Center, 6.0)
@@ -571,6 +581,8 @@ fn scan_dropdown(s: &State) -> El {
                     row()
                         .gap(8.0)
                         .items_center()
+                        .shrink()
+                        .min_w(0.0)
                         .child(icon(&icons::DRIVE, 15.0))
                         .child(
                             text(d.label.clone())
@@ -581,9 +593,14 @@ fn scan_dropdown(s: &State) -> El {
                         ),
                 )
                 .child(
-                    text(format!("{} free", fmt_bytes(d.free)))
-                        .font(small_style())
-                        .color(DIM),
+                    text(match d.space {
+                        Space::Known(info) => format!("{} free", fmt_bytes(info.free)),
+                        Space::Asking => "…".to_string(),
+                        Space::SignIn => "Sign-in needed".to_string(),
+                        Space::Offline => "Not available".to_string(),
+                    })
+                    .font(small_style())
+                    .color(DIM),
                 ),
         );
     }
@@ -2392,6 +2409,17 @@ fn context_menu_row(
         )
 }
 
+/// An entry that can't be used: no highlight, a press does nothing and leaves the menu open, and
+/// resting on it says why (see [`tip`]).
+fn disabled_menu_row(key: &'static str, ic: &'static Icon, label: &'static str) -> El {
+    let entry = context_menu_row(key, ic, label, |_, _| {})
+        .hover_fill(MENU)
+        .opacity(0.5);
+    with_tip(entry, key, "").label(label)
+}
+
+const CONTEXT_W: f32 = 226.0;
+
 fn context_sep() -> El {
     row()
         .w_full()
@@ -2419,7 +2447,7 @@ fn context_menu(s: &State) -> Option<El> {
     // drops Cut, Copy, Delete and one separator.
     let can_compress = CAN_COMPRESS && !menu.group && !s.tree_imported;
     let can_uncompress = can_compress && s.compress_blocker().is_none() && s.can_uncompress();
-    let w = 226.0;
+    let w = CONTEXT_W;
     let h = if menu.group { 166.0 } else { 260.0 }
         + if can_compress { 28.0 } else { 0.0 }
         + if can_uncompress { 28.0 } else { 0.0 };
@@ -2496,17 +2524,15 @@ fn context_menu(s: &State) -> Option<El> {
         ))
         .child(context_sep());
     if can_compress {
-        let entry = context_menu_row(
-            "ctx-compress",
-            &icons::COMPRESS,
-            "Compress",
-            move |s, _tx| s.compress_node(id, false),
-        );
-        // Pressing it still says why this drive can't.
         panel = panel.child(if s.compress_blocker().is_some() {
-            entry.opacity(0.5)
+            disabled_menu_row("ctx-compress", &icons::COMPRESS, "Compress")
         } else {
-            entry
+            context_menu_row(
+                "ctx-compress",
+                &icons::COMPRESS,
+                "Compress",
+                move |s, _tx| s.compress_node(id, false),
+            )
         });
     }
     if can_uncompress {
@@ -2716,6 +2742,10 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
             format!("Move these {count} items to the {trash}{contents}?")
         };
     }
+    if c.allowed == Some(false) {
+        title = "Can't delete".to_string();
+        message = "You can only read here. The server does not allow deleting.".to_string();
+    }
     let ic = if c.is_dir {
         &icons::FOLDER
     } else {
@@ -2806,15 +2836,24 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .gap(10.0)
         .child(text(message).font(body_style()).color(TEXT))
         .child(path_box);
-    if c.permanent {
+    let warning = match (c.allowed, c.network) {
+        // Said above.
+        (Some(false), _) => "",
+        (None, _) => "Asking the server…",
+        (_, true) => "Network drives have no Recycle Bin. This cannot be undone.",
+        _ if c.permanent => "This cannot be undone.",
+        _ => "",
+    };
+    if !warning.is_empty() {
         body = body.child(
-            text("This cannot be undone.")
+            text(warning)
+                .key("delete-warning")
                 .font(small_bold())
-                .color(DANGER),
+                .color(if c.allowed.is_none() { DIM } else { DANGER }),
         );
     }
 
-    let footer_row = row()
+    let mut footer_row = row()
         .w_full()
         .px(14.0)
         .pb(12.0)
@@ -2823,8 +2862,9 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .child(
             button("delete-cancel", "Cancel", false)
                 .on_press(|s: &mut State| s.close_delete_confirm()),
-        )
-        .child(
+        );
+    if c.allowed == Some(true) {
+        footer_row = footer_row.child(
             destructive_button(
                 "delete-confirm",
                 &if c.permanent {
@@ -2835,6 +2875,7 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
             )
             .on_press(|s: &mut State| s.confirm_delete()),
         );
+    }
 
     let dialog = col()
         .key("delete-dialog")
@@ -3142,6 +3183,12 @@ fn install_view(s: &State, latest: &str, footer: El) -> (String, El, El) {
     (format!("Downloading {version}…"), detail, footer)
 }
 
+/// Where a piece `w` wide is in an endless bar: it leaves at the right end and comes back in from
+/// the left.
+fn loop_x(secs: f64, track: f32, w: f32) -> f32 {
+    (secs * 0.45).fract() as f32 * (track + w) - w
+}
+
 fn scanning_overlay(s: &State) -> El {
     let snap = s.progress_snapshot;
     let stats = if snap.files == 0 && snap.dirs == 0 && snap.elapsed_ms < 50.0 {
@@ -3172,9 +3219,8 @@ fn scanning_overlay(s: &State) -> El {
             .fill(rgb(0xf0c04a))
     } else {
         let seg = 136.0f32;
-        let phase = (snap.elapsed_ms / 1000.0 * 0.55).fract() as f32;
         el().key("scan-progress-fill")
-            .absolute(phase * (track_w - seg), 0.0)
+            .absolute(loop_x(snap.elapsed_ms / 1000.0, track_w, seg), 0.0)
             .w(seg)
             .h(8.0)
             .radius(4.0)

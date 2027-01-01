@@ -55,6 +55,8 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 - **Search** — debounced full-scan case-insensitive search (press `/`) with results list showing name, path and size; click to reveal in the tree.
 - **Properties** — in-app properties dialog with name, full path, type, logical/allocated size, contents counts, modified time and attributes.
 - **Delete with confirmation (Delete / Shift+Delete)** — **Delete** asks to move the highlighted file/folder to the Recycle Bin (Windows) or Trash (Linux/BSD freedesktop trash, macOS), citing the full path; **Shift+Delete** asks to delete permanently with a "cannot be undone" warning. Cancel/Escape does nothing. Symlinks are moved/deleted as links; the scan root cannot be deleted.
+- **Network drives (Windows)** — mapped drives are listed even though Saffron runs as administrator, and are scanned by their network address. Their files can't be compressed, and deleting there is permanent. Saffron checks for read-only access before you confirm.
+- **Scan with Saffron (Windows)** — an optional entry in Explorer's right-click menu, off by default in **Settings → General**. It starts scanning that folder or drive right away.
 - **Delete without rescanning** — after a confirmed delete, Saffron does not rescan the disk: the entry stays in the tree with a strikethrough name and dimmed icon (descendants too for a folder), and it gets a red outline on the treemap. The folders above it shrink and move down the list. Entries in the list that you delete in another program are noticed within a few seconds. Pressing Delete again on an already-deleted entry is refused. Click **Scan** (refresh) to remove the deleted entries from view and to pick up new or changed files.
 - **Compress in place** — right-click a file, folder or selection and choose **Compress** to make it take less space while every program keeps reading it as before. There is no dialog: it starts at once with the method from Settings, and **Uncompress** undoes it. Best for things that rarely change: package caches, toolchains, games.
   - **Windows (NTFS):** per-file compression as in `compact /exe` (LZX by default, or XPRESS4K/8K/16K). A file that is changed later goes back to its full size. Windows' own folders and games using DirectStorage are left alone.
@@ -73,7 +75,7 @@ Saffron is a fast disk-usage explorer for Windows, Linux, and (later) macOS, wri
 
 ## Download
 
-**Saffron v2.1.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
+**Saffron v2.2.0** is the current release. Prebuilt x86-64 binaries are published on the [Releases page](https://github.com/Creative-Geek/saffron/releases/latest):
 
 - Windows: `saffron-windows-x86_64.exe` (app), `saffron-cli-windows-x86_64.exe` (Saffron CLI)
 - Linux: `saffron-linux-x86_64` (app), `saffron-cli-linux-x86_64` (Saffron CLI)

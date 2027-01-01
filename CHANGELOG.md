@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.2.0
+
+**Saffron v2.2.0** scans network drives and adds an optional right-click entry to Explorer.
+
+- **Network drives (Windows)** are in the drive list, also with administrator rights, where Windows hides them. If the server needs a password that Windows doesn't have, it asks when you press Scan. A server that is switched off doesn't hold up the window.
+- **Deleting on a network drive** says up front that there is no Recycle Bin, and tells you before you confirm if you only have read access.
+- **Scan with Saffron (Windows):** a right-click entry for folders and drives in Explorer. Turn it on in **Settings → General**. On Windows 11 it is under **Show more options**.
+- **Greyed-out Compress** no longer closes the menu when clicked. Rest the pointer on it to see why it isn't available.
+- **Fixed:** **Open file location** on something already deleted opened the Documents folder. It now opens the closest folder that still exists.
+- **Fixed:** progress bars without a percentage jumped back to the start instead of moving through.
+
+From v1.3.0 on, use **Updates → Update Now**. The Windows program is not Authenticode-signed, so SmartScreen may warn on first download. macOS is not packaged yet.
+
+**Full changelog:** https://github.com/Creative-Geek/saffron/compare/v2.1.0...v2.2.0
+
 ## v2.1.0
 
 **Saffron v2.1.0** runs several compress tasks at once and keeps sizes and free space up to date.

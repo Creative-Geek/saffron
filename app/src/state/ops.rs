@@ -9,8 +9,10 @@ use saffron_engine::compress::{self, Excludes};
 use saffron_engine::{CancelToken, Tree};
 
 use super::{DeleteItem, Install, ScanSource, State};
-use crate::drives::{self, DiskInfo};
+use crate::drives::{self, DiskInfo, Space};
+use crate::explorer_menu;
 use crate::jobs::{Drives, End, Job, Kind, Outcome, Poll, Status, Task, Work, prepare_compress};
+use crate::network;
 use crate::settings::Settings;
 
 /// Whether this system has file compression Saffron can use at all.
@@ -127,6 +129,14 @@ impl State {
     }
 
     pub fn confirm_delete(&mut self) {
+        // Not before the server has said yes.
+        if self
+            .confirm_delete
+            .as_ref()
+            .is_none_or(|c| c.allowed != Some(true))
+        {
+            return;
+        }
         let (Some(c), Some(tree)) = (self.confirm_delete.take(), &self.tree) else {
             return;
         };
@@ -310,8 +320,14 @@ impl State {
         }
         let mut changed = false;
         let shown = self.target_input.text.trim().trim_matches('"') == seen.path;
-        if shown && self.drive_info.is_some() && seen.disk.is_some() && self.drive_info != seen.disk
-        {
+        // How full a network drive is may not be known before this look.
+        let wanted = self.drive_info.is_some()
+            || (network::is_network(&seen.path)
+                && matches!(
+                    self.start_source.as_ref().unwrap_or(&self.source),
+                    ScanSource::Directory(_)
+                ));
+        if shown && wanted && seen.disk.is_some() && self.drive_info != seen.disk {
             self.drive_info = seen.disk;
             changed = true;
         }
@@ -604,6 +620,117 @@ impl State {
         }
     }
 
+    /// Bring Explorer's menu in line with the setting. At startup this corrects the entry after
+    /// Saffron was moved.
+    pub fn update_explorer_menu(&mut self, report: bool) {
+        // Without a settings file this is a test or a snapshot.
+        if self.settings_file.is_none() || cfg!(test) {
+            return;
+        }
+        if let Err(e) = explorer_menu::set(self.settings.explorer_menu) {
+            crate::logging::log_line("ERROR", &format!("Explorer menu: {e}"));
+            if report {
+                let text = format!("Could not change Explorer's menu: {e}");
+                self.toast = Some((text, self.now + 6.0));
+            }
+        }
+    }
+
+    // ── network drives ──────────────────────────────────────────────────────────────────
+
+    /// Ask the servers how full their drives are, each on its own thread.
+    pub fn ask_network_drives(&mut self) {
+        if self.headless_sync {
+            return;
+        }
+        for d in &mut self.drives {
+            let asking = self.space_tasks.iter().any(|(path, _)| *path == d.path);
+            if d.is_network() && !asking {
+                if d.info().is_none() {
+                    d.space = Space::Asking;
+                }
+                let path = d.path.clone();
+                let work = move || drives::ask_space(&path);
+                let task = Task::spawn(self.waker.clone(), work);
+                self.space_tasks.push((d.path.clone(), task));
+            }
+        }
+    }
+
+    pub(super) fn poll_network(&mut self) -> bool {
+        let mut changed = false;
+        for (path, task) in std::mem::take(&mut self.space_tasks) {
+            match task.poll() {
+                Poll::Pending => self.space_tasks.push((path, task)),
+                Poll::Ready(space) => {
+                    self.apply_space(&path, space);
+                    changed = true;
+                }
+                Poll::Lost => {}
+            }
+        }
+        if let Some(task) = self.open_task.take() {
+            match task.poll() {
+                Poll::Pending => self.open_task = Some(task),
+                Poll::Ready(message) => {
+                    self.opened(message);
+                    changed = true;
+                }
+                Poll::Lost => {}
+            }
+        }
+        if let Some(task) = &self.delete_check {
+            let allowed = match task.poll() {
+                Poll::Pending => return changed,
+                Poll::Ready(allowed) => allowed,
+                // The deletion itself tells what is wrong.
+                Poll::Lost => true,
+            };
+            self.delete_check = None;
+            if let Some(c) = &mut self.confirm_delete {
+                c.allowed = Some(allowed);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn apply_space(&mut self, path: &str, space: Space) {
+        let Some(drive) = self.drives.iter_mut().find(|d| d.path == path) else {
+            return;
+        };
+        drive.space = space;
+        if let Some(info) = drive.info()
+            && self.target_input.text == path
+        {
+            self.drive_info = Some(info);
+        }
+    }
+
+    /// Before deleting on a network drive, find out whether the server would let us.
+    pub(super) fn check_delete(&mut self) {
+        self.delete_check = None;
+        let Some(c) = self.confirm_delete.as_ref().filter(|c| c.network) else {
+            return;
+        };
+        // Enough to tell a read-only share; the rest shows when deleting.
+        let paths: Vec<String> = std::iter::once(&c.path)
+            .chain(c.more.iter().map(|i| &i.path))
+            .filter(|p| network::is_network(p))
+            .take(50)
+            .cloned()
+            .collect();
+        let work = move || paths.iter().any(|p| network::may_delete(p));
+        if self.headless_sync {
+            let allowed = work();
+            if let Some(c) = &mut self.confirm_delete {
+                c.allowed = Some(allowed);
+            }
+        } else {
+            self.delete_check = Some(Task::spawn(self.waker.clone(), work));
+        }
+    }
+
     pub fn reset_settings(&mut self) {
         self.change_settings(|s| *s = Settings::default());
         self.apply_settings(None);
@@ -628,6 +755,9 @@ impl State {
         }
         if old.is_none_or(|o| o.sort != s.sort) && self.sort_key != s.sort {
             self.set_sort(s.sort);
+        }
+        if old.is_some_and(|o| o.explorer_menu != s.explorer_menu) {
+            self.update_explorer_menu(true);
         }
     }
 

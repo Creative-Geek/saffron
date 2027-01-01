@@ -18,8 +18,9 @@ use saffron_engine::{
     WalkOptions,
 };
 
-use crate::drives::{self, DiskInfo, DriveEntry};
+use crate::drives::{self, DiskInfo, DriveEntry, Space};
 use crate::jobs::{Jobs, Poll, Task, drop_later};
+use crate::network;
 use crate::selfupdate;
 use crate::settings::Settings;
 use crate::update::{self, ReleaseInfo, UpdateStatus};
@@ -214,6 +215,10 @@ pub struct DeleteConfirm {
     pub path: String,
     pub is_dir: bool,
     pub permanent: bool,
+    /// On a network drive, where nothing goes to the Recycle Bin.
+    pub network: bool,
+    /// Whether deleting is allowed. `None` while the server is being asked.
+    pub allowed: Option<bool>,
 }
 
 /// Totals for the direct loose files of one folder (not including subfolders' contents).
@@ -328,6 +333,12 @@ pub struct State {
     // Ready-to-Scan start screen
     pub target_input: TextEdit,
     pub drives: Vec<DriveEntry>,
+    /// Servers being asked how full a network drive is.
+    space_tasks: Vec<(String, Task<Space>)>,
+    /// The server being asked whether the entries in `confirm_delete` may go.
+    delete_check: Option<Task<bool>>,
+    /// Something being opened; returns what to tell the user, if anything.
+    open_task: Option<Task<Option<String>>>,
     pub drive_index: usize,
     pub picker_open: bool,
     pub drive_info: Option<DiskInfo>,
@@ -480,17 +491,8 @@ impl State {
         let drive_info = drives
             .iter()
             .find(|d| d.path.eq_ignore_ascii_case(&target_text))
-            .map(|d| DiskInfo {
-                total: d.total,
-                free: d.free,
-            })
-            .or_else(|| {
-                if target.is_dir() {
-                    drives::disk_info(&target_text)
-                } else {
-                    None
-                }
-            });
+            .and_then(DriveEntry::info)
+            .or_else(|| drives::local_disk_info(&target_text).filter(|_| target.is_dir()));
         State {
             source,
             tree_imported: false,
@@ -515,6 +517,9 @@ impl State {
             scan_method_pref: Method::Auto,
             target_input: TextEdit::new(target_text),
             drives,
+            space_tasks: Vec::new(),
+            delete_check: None,
+            open_task: None,
             drive_index,
             picker_open: false,
             drive_info,
@@ -640,17 +645,17 @@ impl State {
         s.drive_info = s
             .drives
             .get(idx)
-            .map(|d| DiskInfo {
-                total: d.total,
-                free: d.free,
-            })
-            .or_else(|| drives::disk_info(&s.target_input.text));
+            .and_then(DriveEntry::info)
+            .or_else(|| drives::local_disk_info(&s.target_input.text));
         s.needs_scan = false;
         s
     }
 
     pub fn toggle_picker(&mut self) {
         self.picker_open = !self.picker_open;
+        if self.picker_open {
+            self.ask_network_drives();
+        }
     }
 
     // ── check for updates ─────────────────────────────────────────────────────────────
@@ -808,10 +813,7 @@ impl State {
         self.last_input_path = d.path.clone();
         // Selecting a drive stages it; Scan replaces the current scan (or rescans it).
         self.start_source = Some(ScanSource::Directory(PathBuf::from(&d.path)));
-        self.drive_info = Some(DiskInfo {
-            total: d.total,
-            free: d.free,
-        });
+        self.drive_info = d.info();
         // The list of drives may be old.
         self.watch_soon();
         self.picker_open = false;
@@ -834,7 +836,7 @@ impl State {
         {
             self.drive_index = i;
         }
-        self.drive_info = drives::disk_info(&text);
+        self.drive_info = drives::local_disk_info(&text);
     }
 
     /// Native "Select Multiple..." result: stage several folders for a combined scan.
@@ -886,19 +888,25 @@ impl State {
         let src = if let Some(src) = staged.clone() {
             src
         } else {
-            let raw = self
+            let mut raw = self
                 .target_input
                 .text
                 .trim()
                 .trim_matches('"')
                 .trim()
                 .to_string();
+            if let Some(address) = network::address_of(&raw, &network::drives()) {
+                self.target_input.replace_text(&address);
+                raw = address;
+            }
             if raw.is_empty() {
                 self.scan_error = Some("Choose a drive or folder first".into());
                 return;
             }
             let path = PathBuf::from(&raw);
             match std::fs::metadata(&path) {
+                // The scan finds out, without the window waiting for the server.
+                _ if network::is_network(&raw) => {}
                 Err(e) => {
                     self.scan_error = Some(format!("Cannot open {raw}: {e}"));
                     return;
@@ -911,13 +919,14 @@ impl State {
             }
             ScanSource::Directory(path)
         };
+        let is_dir = |p: &PathBuf| network::is_network(&p.to_string_lossy()) || p.is_dir();
         let err = match &src {
             ScanSource::Multiple(dirs) if dirs.is_empty() => {
                 Some("Choose at least one folder".to_string())
             }
             ScanSource::Multiple(dirs) => dirs
                 .iter()
-                .find(|p| !p.is_dir())
+                .find(|p| !is_dir(p))
                 .map(|p| format!("Not a folder: {}", p.display())),
             ScanSource::MftFile(p) => {
                 (!p.is_file()).then(|| format!("MFT file not found: {}", p.display()))
@@ -926,7 +935,7 @@ impl State {
                 (!p.is_file()).then(|| format!("CSV file not found: {}", p.display()))
             }
             ScanSource::Directory(p) => {
-                (!p.is_dir()).then(|| format!("Not a folder: {}", p.display()))
+                (!is_dir(p)).then(|| format!("Not a folder: {}", p.display()))
             }
         };
         if let Some(err) = err {
@@ -1017,13 +1026,11 @@ impl State {
             .position(|d| d.path.eq_ignore_ascii_case(&path))
         {
             self.drive_index = i;
-            self.drive_info = Some(DiskInfo {
-                total: self.drives[i].total,
-                free: self.drives[i].free,
-            });
+            self.drive_info = self.drives[i].info();
         } else {
-            self.drive_info = drives::disk_info(&path);
+            self.drive_info = drives::local_disk_info(&path);
         }
+        self.ask_network_drives();
     }
 
     #[allow(dead_code)]
@@ -1273,6 +1280,7 @@ impl State {
         changed |= self.poll_compress();
         changed |= self.poll_jobs();
         changed |= self.poll_watch();
+        changed |= self.poll_network();
 
         if let Some(f) = &mut self.flight {
             let start = *f.start.get_or_insert(now);
@@ -1360,7 +1368,7 @@ impl State {
                 self.last_input_path = raw.clone();
                 self.start_source = None;
                 self.source = ScanSource::Directory(PathBuf::from(&raw));
-                self.drive_info = drives::disk_info(&raw);
+                self.drive_info = drives::local_disk_info(&raw);
                 self.scan_error = None;
                 changed = true;
             }
@@ -2455,6 +2463,9 @@ impl State {
     // ── context menu, properties and clipboard ───────────────────────────────────────────
 
     pub fn open_context_menu(&mut self, node: u32, x: f32, y: f32) {
+        // From an earlier menu, so that its explanation doesn't pop up in this one.
+        self.tip = None;
+        self.tip_shown = false;
         self.context_menu = Some(ContextMenu {
             node,
             x,
@@ -2518,27 +2529,55 @@ impl State {
         let is_dir = tree.node(node).is_dir;
         // An imported CSV or MFT file can name any path at all, so never launch from one.
         let imported = self.tree_imported;
-        let problem = if self.is_deleted(node) {
-            Some("Already deleted — press Scan to refresh".to_string())
-        } else if !std::path::Path::new(&path).exists() {
-            Some(format!("Not found on disk: {path}"))
-        } else if imported {
-            crate::actions::reveal_entry(&path);
-            Some("Imported scan: showing the location instead of opening".to_string())
-        } else if !crate::actions::open_entry(&path, is_dir) {
-            Some(format!("Could not open {path}"))
-        } else {
-            None
-        };
-        if let Some(message) = problem {
-            self.toast = Some((message, self.now + 3.5));
+        if self.is_deleted(node) {
+            let text = "Already deleted — press Scan to refresh".to_string();
+            self.toast = Some((text, self.now + 3.5));
+            return;
         }
+        self.open_with(move || {
+            if !std::path::Path::new(&path).exists() {
+                Some(format!("Not found on disk: {path}"))
+            } else if imported {
+                crate::actions::reveal_entry(&path);
+                Some("Imported scan: showing the location instead of opening".to_string())
+            } else if !crate::actions::open_entry(&path, is_dir) {
+                Some(format!("Could not open {path}"))
+            } else {
+                None
+            }
+        });
     }
 
     pub fn context_reveal(&mut self, node: u32) {
         self.context_menu = None;
-        if let Some(path) = self.context_target_path(node) {
-            crate::actions::reveal_in_file_manager(&path);
+        let Some(path) = self.context_target_path(node) else {
+            return;
+        };
+        self.open_with(move || {
+            let entry = std::path::Path::new(&path);
+            let shown = if std::fs::symlink_metadata(entry).is_ok() {
+                crate::actions::reveal_entry(&path)
+            } else {
+                // Explorer answers a path that is gone with the Documents folder.
+                let left = entry.ancestors().skip(1).find(|p| p.is_dir());
+                left.is_some_and(|p| crate::actions::open_entry(&p.to_string_lossy(), true))
+            };
+            (!shown).then(|| "Could not find this location".to_string())
+        });
+    }
+
+    /// Open something on a worker, because a server may take long to answer.
+    fn open_with(&mut self, work: impl FnOnce() -> Option<String> + Send + 'static) {
+        if self.headless_sync {
+            self.opened(work());
+        } else {
+            self.open_task = Some(Task::spawn(self.waker.clone(), work));
+        }
+    }
+
+    fn opened(&mut self, message: Option<String>) {
+        if let Some(message) = message {
+            self.toast = Some((message, self.now + 3.5));
         }
     }
 
@@ -2666,7 +2705,13 @@ impl State {
             .collect();
         if let Some(c) = &mut self.confirm_delete {
             c.more = more;
+            if c.more.iter().any(|i| network::is_network(&i.path)) && !c.network {
+                c.network = true;
+                c.permanent = true;
+                c.allowed = None;
+            }
         }
+        self.check_delete();
         true
     }
 
@@ -2698,14 +2743,18 @@ impl State {
         }
         self.context_menu = None;
         self.properties_node = None;
+        let network = network::is_network(&path);
         self.confirm_delete = Some(DeleteConfirm {
             more: Vec::new(),
+            network,
+            allowed: (!network).then_some(true),
             node,
             name: n.name.to_string(),
             path,
             is_dir: n.is_dir,
-            permanent,
+            permanent: permanent || network,
         });
+        self.check_delete();
         true
     }
 
@@ -3213,7 +3262,10 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 /// token stops remaining folders) and merged under a synthetic root.
 fn run_scan_source(source: &ScanSource, opts: &ScanOptions) -> std::io::Result<Scan> {
     match source {
-        ScanSource::Directory(path) => saffron_engine::scan(path, opts),
+        ScanSource::Directory(path) => {
+            network::connect(path)?;
+            saffron_engine::scan(path, opts)
+        }
         ScanSource::MftFile(path) => {
             let root_name = mft_root_name(path);
             saffron_engine::load_mft_auto(path, &root_name, opts)
@@ -3243,6 +3295,7 @@ fn run_scan_source(source: &ScanSource, opts: &ScanOptions) -> std::io::Result<S
                     cancelled = true;
                     break;
                 }
+                network::connect(dir)?;
                 let scan = saffron_engine::scan(dir, opts)?;
                 errors += scan.errors;
                 cancelled |= scan.cancelled;

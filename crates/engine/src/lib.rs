@@ -99,8 +99,11 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
     let abs = std::path::absolute(path)?;
     let s = abs.to_string_lossy();
     Ok(match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
-        _ => abs,
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(rest),
+        },
+        None => abs,
     })
 }
 

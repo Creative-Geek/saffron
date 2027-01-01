@@ -6,9 +6,52 @@ pub struct DriveEntry {
     pub path: String,
     /// Display label, e.g. `[C:] Local Disk` or `[/] Root filesystem`.
     pub label: String,
-    pub total: u64,
-    pub free: u64,
+    pub space: Space,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    Known(DiskInfo),
+    /// A network drive whose server has not answered yet.
+    Asking,
+    /// The server wants a name and password.
+    SignIn,
+    Offline,
+}
+
+impl DriveEntry {
+    pub fn info(&self) -> Option<DiskInfo> {
+        match self.space {
+            Space::Known(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    pub fn is_network(&self) -> bool {
+        network::is_network(&self.path)
+    }
+}
+
+/// How full a network drive is. Waits for the server, which takes long when it is off.
+pub fn ask_space(path: &str) -> Space {
+    if let Some(info) = disk_info(path) {
+        return Space::Known(info);
+    }
+    match std::fs::read_dir(path) {
+        Err(e) if network::needs_sign_in(&e) => Space::SignIn,
+        _ => Space::Offline,
+    }
+}
+
+/// Like [`disk_info`], but leaves out network paths, so that the window never waits for one.
+pub fn local_disk_info(path: &str) -> Option<DiskInfo> {
+    if network::is_network(path) {
+        return None;
+    }
+    disk_info(path)
+}
+
+use crate::network;
 
 pub use saffron_engine::disk::{DiskInfo, disk_info};
 
@@ -20,9 +63,23 @@ pub fn default_drive(drives: &[DriveEntry]) -> usize {
         .unwrap_or(0)
 }
 
-/// Ready local/removable/network drives (Windows) or the root filesystem (Unix).
+/// Ready local and removable drives and all network drives (Windows), or the root filesystem
+/// (Unix). Does not wait for servers: see [`Space::Asking`].
 pub fn list_drives() -> Vec<DriveEntry> {
-    imp::list_drives()
+    let mut all = imp::list_drives();
+    for drive in network::drives() {
+        let label = drive.label();
+        // Seen by its letter, like in `[C:]`.
+        if !all.iter().any(|d| d.label[..4] == label[..4]) {
+            all.push(DriveEntry {
+                path: drive.address,
+                label,
+                space: Space::Asking,
+            });
+        }
+    }
+    all.sort_by(|a, b| a.label.cmp(&b.label));
+    all
 }
 
 #[cfg(windows)]
@@ -34,7 +91,8 @@ mod imp {
         GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
 
-    use super::{DriveEntry, disk_info};
+    use super::{DriveEntry, Space, disk_info};
+    use crate::network;
 
     fn wide(s: &str) -> Vec<u16> {
         Path::new(s)
@@ -61,7 +119,8 @@ mod imp {
             let kind = match dtype {
                 2 => "Removable Disk",
                 3 => "Local Disk",
-                4 => "Network Drive",
+                // Listed by its address, unless Windows does not tell that.
+                4 if !network::drives().iter().any(|d| d.letter == letter) => "Network Drive",
                 5 => "CD Drive",
                 _ => continue,
             };
@@ -97,8 +156,7 @@ mod imp {
             out.push(DriveEntry {
                 path: root,
                 label: format!("[{letter}:] {name}"),
-                total: info.total,
-                free: info.free,
+                space: Space::Known(info),
             });
         }
         out
@@ -107,7 +165,7 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use super::{DriveEntry, disk_info};
+    use super::{DriveEntry, Space, disk_info};
 
     pub fn list_drives() -> Vec<DriveEntry> {
         let mut out = Vec::new();
@@ -115,8 +173,7 @@ mod imp {
             out.push(DriveEntry {
                 path: "/".to_string(),
                 label: "[/] Root filesystem".to_string(),
-                total: info.total,
-                free: info.free,
+                space: Space::Known(info),
             });
         }
         out

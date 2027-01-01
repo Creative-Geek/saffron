@@ -35,6 +35,11 @@ fn volume_root(path: &Path) -> Option<Vec<u16>> {
 }
 
 pub fn support(path: &Path) -> Result<Backend, String> {
+    let network = || Err("Files on a network drive can't be compressed".to_string());
+    // Before anything that waits for the server.
+    if path.to_string_lossy().starts_with(r"\\") && !path.to_string_lossy().starts_with(r"\\?\") {
+        return network();
+    }
     let unknown = || "This drive could not be checked".to_string();
     let root = volume_root(path).ok_or_else(unknown)?;
     let mut name = [0u16; 32];
@@ -59,7 +64,7 @@ pub fn support(path: &Path) -> Result<Backend, String> {
     let name = String::from_utf16_lossy(&name[..end]);
     // SAFETY: root is NUL-terminated.
     if unsafe { GetDriveTypeW(root.as_ptr()) } == 4 {
-        return Err("Files on a network drive can't be compressed".into());
+        return network();
     }
     if name != "NTFS" {
         return Err(format!("{name} drives don't support this. It needs NTFS."));

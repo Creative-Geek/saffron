@@ -169,7 +169,7 @@ fn bar(s: &State, key: String, share: Option<f32>, width: f32, color: Color) -> 
         Some(share) => (0.0, width * share.clamp(0.0, 1.0)),
         None => {
             let seg = width * 0.3;
-            ((s.now * 0.55).fract() as f32 * (width - seg), seg)
+            (super::loop_x(s.now, width, seg), seg)
         }
     };
     el().key(key)
@@ -548,14 +548,22 @@ fn general_page(s: &State) -> El {
         "",
         check_updates
     ));
-    if cfg!(windows) {
-        page = page.child(setting_switch!(
-            s,
-            "set-elevate",
-            "Ask for administrator rights",
-            "Makes scanning whole drives much faster",
-            elevate
-        ));
+    if cfg!(windows) || cfg!(test) {
+        page = page
+            .child(setting_switch!(
+                s,
+                "set-elevate",
+                "Ask for administrator rights",
+                "Makes scanning whole drives much faster",
+                elevate
+            ))
+            .child(setting_switch!(
+                s,
+                "set-explorer",
+                "Scan with Saffron",
+                "In Explorer's right-click menu",
+                explorer_menu
+            ));
     }
     page.child(el().grow(1.0)).child(
         row().child(

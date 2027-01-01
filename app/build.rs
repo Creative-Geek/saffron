@@ -55,8 +55,8 @@ fn main() {
         let script = format!(
             "1 ICON \"{ico}\"\n\
              1 VERSIONINFO\n\
-             FILEVERSION 2,1,0,0\n\
-             PRODUCTVERSION 2,1,0,0\n\
+             FILEVERSION 2,2,0,0\n\
+             PRODUCTVERSION 2,2,0,0\n\
              BEGIN\n\
                BLOCK \"StringFileInfo\"\n\
                BEGIN\n\
@@ -64,8 +64,8 @@ fn main() {
                  BEGIN\n\
                    VALUE \"ProductName\", \"Saffron\"\n\
                    VALUE \"FileDescription\", \"Saffron disk usage explorer\"\n\
-                   VALUE \"FileVersion\", \"2.1.0\"\n\
-                   VALUE \"ProductVersion\", \"2.1.0\"\n\
+                   VALUE \"FileVersion\", \"2.2.0\"\n\
+                   VALUE \"ProductVersion\", \"2.2.0\"\n\
                    VALUE \"OriginalFilename\", \"saffron.exe\"\n\
                  END\n\
                END\n\
