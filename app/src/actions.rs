@@ -4,6 +4,9 @@
 
 use std::process::Command;
 
+#[cfg(windows)]
+use crate::network;
+
 /// The argument passed to `explorer.exe` to select `path` in its parent folder.
 /// Explorer expects the `/select,` switch followed by the quoted path — quoting the whole
 /// argument (`"/select,C:\Users\Jane Doe\file"`) makes Explorer fall back to Documents when
@@ -263,25 +266,26 @@ pub fn ensure_elevated_or_continue() {
             .collect()
     }
 
-    let mut args_os: Vec<_> = std::env::args_os().collect();
-    if args_os.iter().skip(1).any(|a| a == "--elevated") {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if args.iter().any(|a| a == "--elevated") {
         return;
     }
     if unsafe { IsUserAnAdmin() } != 0 {
         return;
     }
-    let Some(exe_arg) = args_os.first().cloned() else {
-        return;
-    };
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let exe_str = exe.to_string_lossy().into_owned();
-    let mut args: Vec<String> = args_os
-        .drain(1..)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    args.push("--elevated".to_string());
+    // The elevated Saffron does not see network drive letters.
+    let drives = network::drives();
+    let args = network::elevated_args(&args, &drives, |path| {
+        std::path::absolute(path)
+            .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
+    });
     let params = windows_relaunch_params(&args);
     let verb = wide("runas");
     let file = wide(&exe_str);
@@ -292,8 +296,15 @@ pub fn ensure_elevated_or_continue() {
     };
     let cwd_w = std::env::current_dir()
         .ok()
-        .map(|d| wide(&d.to_string_lossy()));
-    let _ = exe_arg;
+        .map(|d| d.to_string_lossy().into_owned())
+        .map(|d| {
+            if network::is_network(&d) || network::address_of(&d, &drives).is_some() {
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+            } else {
+                d
+            }
+        })
+        .map(|d| wide(&d));
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),

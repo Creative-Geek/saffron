@@ -17,10 +17,14 @@ mod actions;
 mod clipboard;
 #[allow(unsafe_code)]
 mod drives;
+#[allow(unsafe_code)]
+mod explorer_menu;
 mod icons;
 mod jobs;
 #[allow(unsafe_code)]
 mod logging;
+#[allow(unsafe_code)]
+mod network;
 #[allow(unsafe_code)]
 mod remove;
 mod selfupdate;
@@ -31,8 +35,6 @@ mod tests;
 mod update;
 mod util;
 mod view;
-
-use std::path::PathBuf;
 
 use rune::{AppSpec, Key, KeyEvent, Mods, Tx, Waker};
 use saffron_engine::ProgressSnapshot;
@@ -66,6 +68,7 @@ fn from_env() -> State {
         s.settings_file = settings::settings_path();
         if let Some(path) = &s.settings_file {
             s.settings = settings::Settings::load(path);
+            s.update_explorer_menu(false);
         }
         s.apply_settings(None);
     }
@@ -103,8 +106,16 @@ fn state_from_args() -> State {
     let headless = is_headless_run();
     let s = match target {
         Some(t) => {
-            let path = PathBuf::from(t);
-            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let path = if cfg!(windows) {
+                // Only tidies up the text; a server may take long to answer.
+                let path = std::path::absolute(&t).unwrap_or_else(|_| t.clone().into());
+                match network::address_of(&path.to_string_lossy(), &network::drives()) {
+                    Some(address) => address.into(),
+                    None => path,
+                }
+            } else {
+                std::fs::canonicalize(&t).unwrap_or_else(|_| t.clone().into())
+            };
             let mut s = State::new(path, headless);
             s.scan_method_pref = method;
             if headless {
@@ -124,6 +135,7 @@ fn state_from_args() -> State {
 
 fn setup(s: &mut State, waker: Waker) {
     s.waker = Some(waker);
+    s.ask_network_drives();
     if s.needs_scan {
         s.needs_scan = false;
         s.start_scan();
@@ -441,6 +453,16 @@ fn scene_delete(s: &mut State) {
     let _ = s.request_delete(false);
 }
 
+fn scene_delete_network(s: &mut State) {
+    scene_delete(s);
+    if let Some(c) = &mut s.confirm_delete {
+        c.path = r"\\192.168.1.80\Z-Drive\Backups\old.zip".into();
+        c.permanent = true;
+        c.network = true;
+        c.allowed = Some(false);
+    }
+}
+
 fn scene_deleted(s: &mut State) {
     scene_folder(s);
     let target = s.cur_folder;
@@ -474,7 +496,23 @@ fn scene_start(s: &mut State) {
 }
 
 fn scene_start_picker(s: &mut State) {
+    use drives::{DiskInfo, DriveEntry, Space};
     s.return_to_start();
+    let known = Space::Known(DiskInfo {
+        total: 2_000_000_000_000,
+        free: 412_000_000_000,
+    });
+    for (letter, share, space) in [
+        ('N', "500gb-hdd", known),
+        ('Q', "2TB-Movies", Space::SignIn),
+        ('Z', "Z-Drive", Space::Offline),
+    ] {
+        s.drives.push(DriveEntry {
+            path: format!(r"\\192.168.1.80\{share}"),
+            label: format!("[{letter}:] {share} (192.168.1.80)"),
+            space,
+        });
+    }
     s.picker_open = true;
 }
 
@@ -604,6 +642,7 @@ fn app_spec() -> AppSpec<State> {
             ("context", scene_context),
             ("properties", scene_properties),
             ("delete", scene_delete),
+            ("delete-network", scene_delete_network),
             ("deleted", scene_deleted),
             ("selected", scene_selected),
             ("delete-many", scene_delete_many),

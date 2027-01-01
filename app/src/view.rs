@@ -16,6 +16,7 @@ use rune::{
 use saffron_engine::SortKey;
 use saffron_engine::treemap;
 
+use crate::drives::Space;
 use crate::icons;
 use crate::state::{
     CAN_COMPRESS, FLY_SECS, FileSort, MapLabel, Row, RowKind, ScanSource, SettingsTab, State,
@@ -571,6 +572,8 @@ fn scan_dropdown(s: &State) -> El {
                     row()
                         .gap(8.0)
                         .items_center()
+                        .shrink()
+                        .min_w(0.0)
                         .child(icon(&icons::DRIVE, 15.0))
                         .child(
                             text(d.label.clone())
@@ -581,9 +584,14 @@ fn scan_dropdown(s: &State) -> El {
                         ),
                 )
                 .child(
-                    text(format!("{} free", fmt_bytes(d.free)))
-                        .font(small_style())
-                        .color(DIM),
+                    text(match d.space {
+                        Space::Known(info) => format!("{} free", fmt_bytes(info.free)),
+                        Space::Asking => "…".to_string(),
+                        Space::SignIn => "Sign-in needed".to_string(),
+                        Space::Offline => "Not available".to_string(),
+                    })
+                    .font(small_style())
+                    .color(DIM),
                 ),
         );
     }
@@ -2806,15 +2814,23 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .gap(10.0)
         .child(text(message).font(body_style()).color(TEXT))
         .child(path_box);
-    if c.permanent {
+    let warning = match (c.allowed, c.network) {
+        (Some(false), _) => "You can only read here. The server does not let you delete this.",
+        (None, _) => "Asking the server…",
+        (_, true) => "Network drives have no Recycle Bin. This cannot be undone.",
+        _ if c.permanent => "This cannot be undone.",
+        _ => "",
+    };
+    if !warning.is_empty() {
         body = body.child(
-            text("This cannot be undone.")
+            text(warning)
+                .key("delete-warning")
                 .font(small_bold())
-                .color(DANGER),
+                .color(if c.allowed.is_none() { DIM } else { DANGER }),
         );
     }
 
-    let footer_row = row()
+    let mut footer_row = row()
         .w_full()
         .px(14.0)
         .pb(12.0)
@@ -2823,8 +2839,9 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
         .child(
             button("delete-cancel", "Cancel", false)
                 .on_press(|s: &mut State| s.close_delete_confirm()),
-        )
-        .child(
+        );
+    if c.allowed == Some(true) {
+        footer_row = footer_row.child(
             destructive_button(
                 "delete-confirm",
                 &if c.permanent {
@@ -2835,6 +2852,7 @@ fn delete_confirm_dialog(s: &State) -> Option<El> {
             )
             .on_press(|s: &mut State| s.confirm_delete()),
         );
+    }
 
     let dialog = col()
         .key("delete-dialog")

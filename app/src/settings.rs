@@ -15,6 +15,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// Windows: ask for administrator rights at startup, for the fast scan of whole drives.
     pub elevate: bool,
+    /// Windows: "Scan with Saffron" in Explorer's right-click menu.
+    pub explorer_menu: bool,
     pub show_map: bool,
     pub show_types: bool,
     pub basis: Basis,
@@ -40,6 +42,7 @@ impl Default for Settings {
         Settings {
             check_updates: false,
             elevate: true,
+            explorer_menu: false,
             show_map: true,
             show_types: true,
             basis: Basis::Allocated,
@@ -112,6 +115,7 @@ impl Settings {
         Settings {
             check_updates: flag("check_updates", d.check_updates),
             elevate: flag("elevate", d.elevate),
+            explorer_menu: flag("explorer_menu", d.explorer_menu),
             show_map: flag("show_map", d.show_map),
             show_types: flag("show_types", d.show_types),
             basis: match word("map_size") {
@@ -149,6 +153,7 @@ impl Settings {
         for (key, value) in [
             ("check_updates", json!(self.check_updates)),
             ("elevate", json!(self.elevate)),
+            ("explorer_menu", json!(self.explorer_menu)),
             ("show_map", json!(self.show_map)),
             ("show_types", json!(self.show_types)),
             (
@@ -224,6 +229,7 @@ mod tests {
         let changed = Settings {
             check_updates: true,
             elevate: false,
+            explorer_menu: true,
             show_map: false,
             show_types: false,
             basis: Basis::Logical,

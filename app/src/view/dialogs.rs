@@ -548,14 +548,22 @@ fn general_page(s: &State) -> El {
         "",
         check_updates
     ));
-    if cfg!(windows) {
-        page = page.child(setting_switch!(
-            s,
-            "set-elevate",
-            "Ask for administrator rights",
-            "Makes scanning whole drives much faster",
-            elevate
-        ));
+    if cfg!(windows) || cfg!(test) {
+        page = page
+            .child(setting_switch!(
+                s,
+                "set-elevate",
+                "Ask for administrator rights",
+                "Makes scanning whole drives much faster",
+                elevate
+            ))
+            .child(setting_switch!(
+                s,
+                "set-explorer",
+                "Scan with Saffron",
+                "In Explorer's right-click menu",
+                explorer_menu
+            ));
     }
     page.child(el().grow(1.0)).child(
         row().child(

@@ -2738,6 +2738,8 @@ fn settings_apply_at_once_and_are_saved() {
     settle_map(&mut rt);
     click(&mut rt, "settings-btn");
     assert!(has_key(&rt, "settings-dialog"));
+    click(&mut rt, "set-explorer");
+    assert!(crate::settings::Settings::load(&file).explorer_menu);
     click(&mut rt, "tab-view");
     click(&mut rt, "set-map");
     assert!(!rt.state.show_map);
@@ -3006,4 +3008,67 @@ fn cancel_ends_a_scan_at_once() {
     assert!(cancel.is_cancelled() && !rt.state.scanning);
     assert!(!has_key(&rt, "scanning-overlay"));
     assert_eq!(rt.state.scan_error.as_deref(), Some("Scan cancelled"));
+}
+
+#[test]
+fn network_drives_are_listed_and_never_hold_up_the_window() {
+    use crate::drives::{DiskInfo, DriveEntry, Space};
+    let dir = make_sample_dir();
+    let mut rt = runtime(state_from_dir(dir.path()));
+    rt.update(|s, _| {
+        s.return_to_start();
+        for (label, path) in [("[N:] a (nas)", r"\\nas\a"), ("[Z:] b (nas)", r"\\nas\b")] {
+            s.drives.push(DriveEntry {
+                path: path.into(),
+                label: label.into(),
+                space: Space::Asking,
+            });
+        }
+    });
+    pump(&mut rt, 2);
+    let n = rt.state.drives.len() - 2;
+    click(&mut rt, "drive-select");
+    click(&mut rt, &format!("drive-{n}"));
+    assert_eq!(rt.state.target_input.text, r"\\nas\a");
+    assert_eq!(rt.state.drive_info, None);
+    // The answer shows only for the drive that is selected.
+    let info = DiskInfo { total: 9, free: 4 };
+    rt.state.apply_space(r"\\nas\b", Space::Known(info));
+    assert_eq!(rt.state.drive_info, None);
+    rt.state.apply_space(r"\\nas\a", Space::Known(info));
+    assert_eq!(rt.state.drive_info, Some(info));
+    rt.state.apply_space(r"\\nas\a", Space::Offline);
+    assert_eq!(rt.state.drives[n].space, Space::Offline);
+    // The scan itself tells that nothing is there.
+    click(&mut rt, "scan-btn");
+    assert!(rt.state.scan_error.is_some() && !rt.state.scanning);
+}
+
+#[test]
+fn deleting_on_a_network_drive_waits_for_the_server() {
+    let mut tree = Tree::with_root(r"\\nas\share");
+    let file = tree.push(0, saffron_engine::tree::Node::new("a.txt", false));
+    tree.compute_totals();
+    let mut rt = runtime(State::from_tree(r"\\nas\share".into(), tree, true));
+    pump(&mut rt, 2);
+    rt.update(move |s, _| {
+        assert!(s.request_delete_node(file, false));
+    });
+    let confirm = rt.state.confirm_delete.clone().unwrap();
+    assert!(confirm.network && confirm.permanent);
+    assert_eq!(confirm.path, r"\\nas\share\a.txt");
+
+    // Neither while asking nor after a no can it be confirmed.
+    for allowed in [None, Some(false)] {
+        rt.update(move |s, _| s.confirm_delete.as_mut().unwrap().allowed = allowed);
+        pump(&mut rt, 2);
+        assert!(has_key(&rt, "delete-warning"));
+        assert!(!has_key(&rt, "delete-confirm"));
+        rt.update(|s, _| s.confirm_delete());
+        assert!(rt.state.confirm_delete.is_some());
+        assert!(rt.state.jobs.list.is_empty());
+    }
+    rt.update(|s, _| s.confirm_delete.as_mut().unwrap().allowed = Some(true));
+    pump(&mut rt, 2);
+    assert!(has_key(&rt, "delete-confirm"));
 }
