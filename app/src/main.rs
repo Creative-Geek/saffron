@@ -453,6 +453,13 @@ fn scene_delete(s: &mut State) {
     let _ = s.request_delete(false);
 }
 
+fn scene_context_disabled(s: &mut State) {
+    scene_context(s);
+    s.compress_support = Some(Err("Files on a network drive can't be compressed".into()));
+    s.tip = Some(("ctx-compress", "", None));
+    s.tip_shown = true;
+}
+
 fn scene_delete_network(s: &mut State) {
     scene_delete(s);
     if let Some(c) = &mut s.confirm_delete {
@@ -640,6 +647,7 @@ fn app_spec() -> AppSpec<State> {
             ("scanning", scene_scanning),
             ("types-hidden", scene_types_hidden),
             ("context", scene_context),
+            ("context-disabled", scene_context_disabled),
             ("properties", scene_properties),
             ("delete", scene_delete),
             ("delete-network", scene_delete_network),

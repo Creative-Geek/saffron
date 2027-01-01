@@ -264,14 +264,23 @@ fn flight(s: &State) -> Option<El> {
     )
 }
 
-/// The name of the icon button the pointer rests on.
+/// The name of the icon button the pointer rests on, or why a menu entry is greyed out.
 fn tip(s: &State) -> Option<El> {
-    let (key, label, _) = s.tip.filter(|_| s.tip_shown)?;
-    let side = if key == "tasks-btn" {
-        Side::Top
-    } else {
-        Side::Bottom
-    };
+    let (key, mut label, _) = s.tip.filter(|_| s.tip_shown)?;
+    let mut side = Side::Bottom;
+    if key == "tasks-btn" {
+        side = Side::Top;
+    } else if key == "ctx-compress" {
+        // Why this entry is greyed out, next to the menu, on the side with room for it.
+        let menu = s.context_menu?;
+        label = s.compress_blocker()?;
+        let room = s.win_w - menu.x - CONTEXT_W - 12.0;
+        side = if room > label.chars().count() as f32 * 7.0 + 18.0 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+    }
     Some(
         el().key("tip")
             .anchored(key, side, Align::Center, 6.0)
@@ -2400,6 +2409,17 @@ fn context_menu_row(
         )
 }
 
+/// An entry that can't be used: no highlight, a press does nothing and leaves the menu open, and
+/// resting on it says why (see [`tip`]).
+fn disabled_menu_row(key: &'static str, ic: &'static Icon, label: &'static str) -> El {
+    let entry = context_menu_row(key, ic, label, |_, _| {})
+        .hover_fill(MENU)
+        .opacity(0.5);
+    with_tip(entry, key, "").label(label)
+}
+
+const CONTEXT_W: f32 = 226.0;
+
 fn context_sep() -> El {
     row()
         .w_full()
@@ -2427,7 +2447,7 @@ fn context_menu(s: &State) -> Option<El> {
     // drops Cut, Copy, Delete and one separator.
     let can_compress = CAN_COMPRESS && !menu.group && !s.tree_imported;
     let can_uncompress = can_compress && s.compress_blocker().is_none() && s.can_uncompress();
-    let w = 226.0;
+    let w = CONTEXT_W;
     let h = if menu.group { 166.0 } else { 260.0 }
         + if can_compress { 28.0 } else { 0.0 }
         + if can_uncompress { 28.0 } else { 0.0 };
@@ -2504,17 +2524,15 @@ fn context_menu(s: &State) -> Option<El> {
         ))
         .child(context_sep());
     if can_compress {
-        let entry = context_menu_row(
-            "ctx-compress",
-            &icons::COMPRESS,
-            "Compress",
-            move |s, _tx| s.compress_node(id, false),
-        );
-        // Pressing it still says why this drive can't.
         panel = panel.child(if s.compress_blocker().is_some() {
-            entry.opacity(0.5)
+            disabled_menu_row("ctx-compress", &icons::COMPRESS, "Compress")
         } else {
-            entry
+            context_menu_row(
+                "ctx-compress",
+                &icons::COMPRESS,
+                "Compress",
+                move |s, _tx| s.compress_node(id, false),
+            )
         });
     }
     if can_uncompress {

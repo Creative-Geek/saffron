@@ -669,11 +669,11 @@ impl State {
                 Poll::Lost => {}
             }
         }
-        if let Some(task) = self.location_task.take() {
+        if let Some(task) = self.open_task.take() {
             match task.poll() {
-                Poll::Pending => self.location_task = Some(task),
-                Poll::Ready(location) => {
-                    self.show_location(location);
+                Poll::Pending => self.open_task = Some(task),
+                Poll::Ready(message) => {
+                    self.opened(message);
                     changed = true;
                 }
                 Poll::Lost => {}

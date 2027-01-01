@@ -206,14 +206,6 @@ pub struct DeleteItem {
     pub is_dir: bool,
 }
 
-/// What "Open file location" can show.
-enum Location {
-    Entry(String),
-    /// The entry is gone; this is the closest folder that is still there.
-    Folder(String),
-    Gone,
-}
-
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
     /// Further entries of a multi-selection delete; the other fields describe the first.
@@ -345,7 +337,8 @@ pub struct State {
     space_tasks: Vec<(String, Task<Space>)>,
     /// The server being asked whether the entries in `confirm_delete` may go.
     delete_check: Option<Task<bool>>,
-    location_task: Option<Task<Location>>,
+    /// Something being opened; returns what to tell the user, if anything.
+    open_task: Option<Task<Option<String>>>,
     pub drive_index: usize,
     pub picker_open: bool,
     pub drive_info: Option<DiskInfo>,
@@ -526,7 +519,7 @@ impl State {
             drives,
             space_tasks: Vec::new(),
             delete_check: None,
-            location_task: None,
+            open_task: None,
             drive_index,
             picker_open: false,
             drive_info,
@@ -2470,6 +2463,9 @@ impl State {
     // ── context menu, properties and clipboard ───────────────────────────────────────────
 
     pub fn open_context_menu(&mut self, node: u32, x: f32, y: f32) {
+        // From an earlier menu, so that its explanation doesn't pop up in this one.
+        self.tip = None;
+        self.tip_shown = false;
         self.context_menu = Some(ContextMenu {
             node,
             x,
@@ -2533,21 +2529,23 @@ impl State {
         let is_dir = tree.node(node).is_dir;
         // An imported CSV or MFT file can name any path at all, so never launch from one.
         let imported = self.tree_imported;
-        let problem = if self.is_deleted(node) {
-            Some("Already deleted — press Scan to refresh".to_string())
-        } else if !std::path::Path::new(&path).exists() {
-            Some(format!("Not found on disk: {path}"))
-        } else if imported {
-            crate::actions::reveal_entry(&path);
-            Some("Imported scan: showing the location instead of opening".to_string())
-        } else if !crate::actions::open_entry(&path, is_dir) {
-            Some(format!("Could not open {path}"))
-        } else {
-            None
-        };
-        if let Some(message) = problem {
-            self.toast = Some((message, self.now + 3.5));
+        if self.is_deleted(node) {
+            let text = "Already deleted — press Scan to refresh".to_string();
+            self.toast = Some((text, self.now + 3.5));
+            return;
         }
+        self.open_with(move || {
+            if !std::path::Path::new(&path).exists() {
+                Some(format!("Not found on disk: {path}"))
+            } else if imported {
+                crate::actions::reveal_entry(&path);
+                Some("Imported scan: showing the location instead of opening".to_string())
+            } else if !crate::actions::open_entry(&path, is_dir) {
+                Some(format!("Could not open {path}"))
+            } else {
+                None
+            }
+        });
     }
 
     pub fn context_reveal(&mut self, node: u32) {
@@ -2555,35 +2553,31 @@ impl State {
         let Some(path) = self.context_target_path(node) else {
             return;
         };
-        // On a worker, because a server may take long to answer.
-        let work = move || {
-            let path = std::path::Path::new(&path);
-            if std::fs::symlink_metadata(path).is_ok() {
-                return Location::Entry(path.to_string_lossy().into_owned());
-            }
-            // Explorer answers a path that is gone with the Documents folder.
-            path.ancestors()
-                .skip(1)
-                .find(|p| p.is_dir())
-                .map_or(Location::Gone, |p| {
-                    Location::Folder(p.to_string_lossy().into_owned())
-                })
-        };
+        self.open_with(move || {
+            let entry = std::path::Path::new(&path);
+            let shown = if std::fs::symlink_metadata(entry).is_ok() {
+                crate::actions::reveal_entry(&path)
+            } else {
+                // Explorer answers a path that is gone with the Documents folder.
+                let left = entry.ancestors().skip(1).find(|p| p.is_dir());
+                left.is_some_and(|p| crate::actions::open_entry(&p.to_string_lossy(), true))
+            };
+            (!shown).then(|| "Could not find this location".to_string())
+        });
+    }
+
+    /// Open something on a worker, because a server may take long to answer.
+    fn open_with(&mut self, work: impl FnOnce() -> Option<String> + Send + 'static) {
         if self.headless_sync {
-            self.show_location(work());
+            self.opened(work());
         } else {
-            self.location_task = Some(Task::spawn(self.waker.clone(), work));
+            self.open_task = Some(Task::spawn(self.waker.clone(), work));
         }
     }
 
-    fn show_location(&mut self, location: Location) {
-        let shown = match &location {
-            Location::Entry(path) => crate::actions::reveal_entry(path),
-            Location::Folder(path) => crate::actions::open_entry(path, true),
-            Location::Gone => false,
-        };
-        if !shown {
-            self.toast = Some(("Could not find this location".into(), self.now + 3.5));
+    fn opened(&mut self, message: Option<String>) {
+        if let Some(message) = message {
+            self.toast = Some((message, self.now + 3.5));
         }
     }
 

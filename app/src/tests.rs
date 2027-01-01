@@ -2629,13 +2629,25 @@ fn compress_starts_at_once_and_flies_to_the_task_button() {
         assert!(!has_key(&rt, "ctx-compress"));
         return;
     }
-    // A drive that can't do it says why and starts nothing.
+    // A drive that can't do it says why when the pointer rests there, and starts nothing.
     let real = rt.state.compress_support.clone().unwrap();
     rt.update(|s, _| s.compress_support = Some(Err("needs another drive".into())));
     pump(&mut rt, 1);
     assert!(!has_key(&rt, "ctx-uncompress"));
     click(&mut rt, "ctx-compress");
-    assert_eq!(rt.state.toast.as_ref().unwrap().0, "needs another drive");
+    wait_until(&mut rt, "explanation", |s| s.tip_shown);
+    pump(&mut rt, 1);
+    let (tip, _) = rt.presented("tip").expect("tip");
+    let (menu, _) = rt.presented("context-menu").expect("menu");
+    println!("{tip:?} {menu:?}");
+    // The press did nothing, not even close the menu.
+    assert!(has_key(&rt, "context-menu"));
+    assert!(
+        rt.state
+            .toast
+            .as_ref()
+            .is_none_or(|t| t.0 != "needs another drive")
+    );
     assert!(rt.state.jobs.list.is_empty() && rt.state.flight.is_none());
 
     // Not known yet: the task finds out by itself.
