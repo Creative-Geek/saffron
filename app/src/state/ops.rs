@@ -669,6 +669,16 @@ impl State {
                 Poll::Lost => {}
             }
         }
+        if let Some(task) = self.location_task.take() {
+            match task.poll() {
+                Poll::Pending => self.location_task = Some(task),
+                Poll::Ready(location) => {
+                    self.show_location(location);
+                    changed = true;
+                }
+                Poll::Lost => {}
+            }
+        }
         if let Some(task) = &self.delete_check {
             let allowed = match task.poll() {
                 Poll::Pending => return changed,

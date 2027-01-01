@@ -169,7 +169,7 @@ fn bar(s: &State, key: String, share: Option<f32>, width: f32, color: Color) -> 
         Some(share) => (0.0, width * share.clamp(0.0, 1.0)),
         None => {
             let seg = width * 0.3;
-            ((s.now * 0.55).fract() as f32 * (width - seg), seg)
+            (super::loop_x(s.now, width, seg), seg)
         }
     };
     el().key(key)

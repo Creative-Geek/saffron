@@ -5,6 +5,8 @@
 - **Network drives (Windows)** are in the drive list, also with administrator rights, where Windows hides them. If the server needs a password that Windows doesn't have, it asks when you press Scan. A server that is switched off doesn't hold up the window.
 - **Deleting on a network drive** says up front that there is no Recycle Bin, and tells you before you confirm if you only have read access.
 - **Scan with Saffron (Windows):** a right-click entry for folders and drives in Explorer. Turn it on in **Settings → General**. On Windows 11 it is under **Show more options**.
+- **Fixed:** **Open file location** on something already deleted opened the Documents folder. It now opens the closest folder that still exists.
+- **Fixed:** progress bars without a percentage jumped back to the start instead of moving through.
 
 ## v2.1.0
 

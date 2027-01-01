@@ -3165,6 +3165,12 @@ fn install_view(s: &State, latest: &str, footer: El) -> (String, El, El) {
     (format!("Downloading {version}…"), detail, footer)
 }
 
+/// Where a piece `w` wide is in an endless bar: it leaves at the right end and comes back in from
+/// the left.
+fn loop_x(secs: f64, track: f32, w: f32) -> f32 {
+    (secs * 0.45).fract() as f32 * (track + w) - w
+}
+
 fn scanning_overlay(s: &State) -> El {
     let snap = s.progress_snapshot;
     let stats = if snap.files == 0 && snap.dirs == 0 && snap.elapsed_ms < 50.0 {
@@ -3195,9 +3201,8 @@ fn scanning_overlay(s: &State) -> El {
             .fill(rgb(0xf0c04a))
     } else {
         let seg = 136.0f32;
-        let phase = (snap.elapsed_ms / 1000.0 * 0.55).fract() as f32;
         el().key("scan-progress-fill")
-            .absolute(phase * (track_w - seg), 0.0)
+            .absolute(loop_x(snap.elapsed_ms / 1000.0, track_w, seg), 0.0)
             .w(seg)
             .h(8.0)
             .radius(4.0)

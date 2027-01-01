@@ -116,6 +116,7 @@ thread_local! {
 }
 
 /// Select a file/folder in the OS file manager. Never opens or deletes anything.
+#[cfg_attr(test, allow(dead_code))]
 pub fn reveal_in_file_manager(path: &str) -> bool {
     #[cfg(target_os = "windows")]
     {

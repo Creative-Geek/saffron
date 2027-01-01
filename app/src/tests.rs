@@ -3072,3 +3072,34 @@ fn deleting_on_a_network_drive_waits_for_the_server() {
     pump(&mut rt, 2);
     assert!(has_key(&rt, "delete-confirm"));
 }
+
+#[test]
+fn location_of_a_deleted_entry_is_the_closest_folder_left() {
+    let dir = make_sample_dir();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let mut state = state_from_dir(&root);
+    let tree = state.tree.clone().unwrap();
+    let file = tree.find("Alpha/a.txt").unwrap();
+    let alpha = tree.path(tree.node(file).parent);
+    let clear = || {
+        crate::actions::OPENED.with_borrow_mut(Vec::clear);
+        crate::actions::REVEALED.with_borrow_mut(Vec::clear);
+    };
+    let revealed = || crate::actions::REVEALED.with_borrow(Clone::clone);
+    clear();
+    state.context_reveal(file);
+    assert_eq!(revealed(), vec![tree.path(file)]);
+    assert!(opened().is_empty());
+
+    clear();
+    fs::remove_file(tree.path(file)).unwrap();
+    state.context_reveal(file);
+    assert_eq!(opened(), vec![(alpha.clone(), true)]);
+    assert!(revealed().is_empty());
+
+    clear();
+    fs::remove_dir_all(&alpha).unwrap();
+    state.context_reveal(file);
+    assert_eq!(opened().len(), 1);
+    assert_eq!(fs::canonicalize(&opened()[0].0).unwrap(), root);
+}

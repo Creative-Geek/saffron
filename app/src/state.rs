@@ -206,6 +206,14 @@ pub struct DeleteItem {
     pub is_dir: bool,
 }
 
+/// What "Open file location" can show.
+enum Location {
+    Entry(String),
+    /// The entry is gone; this is the closest folder that is still there.
+    Folder(String),
+    Gone,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeleteConfirm {
     /// Further entries of a multi-selection delete; the other fields describe the first.
@@ -337,6 +345,7 @@ pub struct State {
     space_tasks: Vec<(String, Task<Space>)>,
     /// The server being asked whether the entries in `confirm_delete` may go.
     delete_check: Option<Task<bool>>,
+    location_task: Option<Task<Location>>,
     pub drive_index: usize,
     pub picker_open: bool,
     pub drive_info: Option<DiskInfo>,
@@ -517,6 +526,7 @@ impl State {
             drives,
             space_tasks: Vec::new(),
             delete_check: None,
+            location_task: None,
             drive_index,
             picker_open: false,
             drive_info,
@@ -2542,8 +2552,38 @@ impl State {
 
     pub fn context_reveal(&mut self, node: u32) {
         self.context_menu = None;
-        if let Some(path) = self.context_target_path(node) {
-            crate::actions::reveal_in_file_manager(&path);
+        let Some(path) = self.context_target_path(node) else {
+            return;
+        };
+        // On a worker, because a server may take long to answer.
+        let work = move || {
+            let path = std::path::Path::new(&path);
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Location::Entry(path.to_string_lossy().into_owned());
+            }
+            // Explorer answers a path that is gone with the Documents folder.
+            path.ancestors()
+                .skip(1)
+                .find(|p| p.is_dir())
+                .map_or(Location::Gone, |p| {
+                    Location::Folder(p.to_string_lossy().into_owned())
+                })
+        };
+        if self.headless_sync {
+            self.show_location(work());
+        } else {
+            self.location_task = Some(Task::spawn(self.waker.clone(), work));
+        }
+    }
+
+    fn show_location(&mut self, location: Location) {
+        let shown = match &location {
+            Location::Entry(path) => crate::actions::reveal_entry(path),
+            Location::Folder(path) => crate::actions::open_entry(path, true),
+            Location::Gone => false,
+        };
+        if !shown {
+            self.toast = Some(("Could not find this location".into(), self.now + 3.5));
         }
     }
 
